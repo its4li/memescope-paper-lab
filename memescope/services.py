@@ -454,11 +454,13 @@ class AppServices:
     def run_provider_replay(self, now=None) -> dict[str, Any]:
         """Point-in-time paper replay over locally stored provider snapshots + OHLCV.
 
-        Archived OHLCV bars are used only at bucket-close times at/before ``now`` and
-        only after the local OHLCV response was stored. Discovery fields must come
-        from a local snapshot observed at/before the bar time; OHLCV never creates a
-        discovery record. Entries/exits use next-bar opens / intrabar levels as
-        modeled assumptions, not guaranteed executable prices.
+        Each bar is admitted only when its OHLCV bucket is complete at the decision
+        time and its original local observed_at is at or before that decision time.
+        Discovery fields must come from a local snapshot observed at/before the bar
+        time; OHLCV never creates a discovery record. Candles lacking local
+        availability timestamps are treated as retrospective-only and skipped.
+        Entries/exits use next-bar opens / intrabar levels as modeled assumptions,
+        not guaranteed executable prices.
         """
 
         replay_as_of = utcnow() if now is None else now
@@ -501,6 +503,12 @@ class AppServices:
         report["coverage"]["replay_error_count"] = len(errors)
         report["coverage"]["replay_errors"] = errors[:100]
         report["coverage"]["replay_as_of"] = to_iso(replay_as_of)
+        report["coverage"]["availability_policy"] = (
+            "OHLCV_LOCAL_OBSERVED_AT_LTE_DECISION_TIME_AND_BUCKET_COMPLETE"
+        )
+        report["coverage"]["retrospective_candles_skipped"] = sum(
+            1 for error in errors if "RETROSPECTIVE" in error
+        )
         self._persist_backtest_report(report)
         return report
 

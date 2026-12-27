@@ -224,7 +224,9 @@ Implemented adapter behavior (no API key, no sign-up, read-only GET only):
 - **Conservative request budget:** default `max_requests_per_minute: 5`, `max_retries: 1`,
   `ohlcv_pools_per_scan: 1`. The upper-bound requests per scan (1 new_pools + 1 OHLCV × 2 attempts = 4)
   are reserved in SQLite before fetching and must fit within the 5/minute cap. Config validation rejects a
-  plan that exceeds the cap.
+  plan that exceeds the cap. `base_url` is structurally validated as an HTTPS URL with a valid hostname and
+  optional base path; userinfo (`user:password@`), query strings and fragments are rejected so credentials
+  cannot leak into requests or stored provenance, and validation errors do not echo the rejected URL.
 - **Refresh/pacing:** `refresh_seconds: 120` is the minimum background scan interval in GeckoTerminal mode
   (`effective_scan_interval_seconds = max(app.scan_interval_seconds, refresh_seconds)`). Manual scans are
   still subject to the persistent per-minute request budget. The OHLCV set is selected deterministically
@@ -276,12 +278,15 @@ All limits and env names are in `config/demo.yaml` and `.env.example`.
   database backup, or drop the four new tables and remove migration marker 3 (tested); no prior row is
   rewritten. Migrations run automatically and idempotently on startup.
 - **Point-in-time replay:** `build_provider_replay_bars` requires a locally stored discovery snapshot with
-  `observed_at <= bar time` (same chain, pool, token, provider and synthetic label); discovery field
-  timestamps are preserved and only an OHLCV close mark is overlaid at bucket completion. A candle is used
-  only at `candle_at + interval` (complete bucket), never before, and only if its response was stored by the
-  replay cutoff. OHLCV alone produces no bars and no discovery. Provider replay fills at next-bar opens or
-  intrabar stop/take-profit levels as modeled assumptions; it does not claim executable prices. Mixed
-  synthetic and provider bars are rejected unless from one declared source label.
+  `observed_at <= decision time` (same chain, pool, token, provider and synthetic label); discovery field
+  timestamps are preserved. A bar is admitted only when its OHLCV bucket is complete at the decision time
+  (`candle_at + interval`) **and** the candle's original local `observed_at` is at or before that decision
+  time; `replay_as_of` is only the replay execution cutoff, not the availability time. The close mark keeps
+  its original receipt timestamp (the bucket-close time is recorded separately); candles with candle times
+  but no local `observed_at` are retrospective-only and are skipped rather than inferred. OHLCV alone
+  produces no bars and no discovery. Provider replay fills at next-bar opens or intrabar stop/take-profit
+  levels as modeled assumptions; it does not claim executable prices. Mixed synthetic and provider bars are
+  rejected unless from one declared source label.
 
 ### Backtest, replay, and evaluation limits
 
@@ -289,12 +294,17 @@ All limits and env names are in `config/demo.yaml` and `.env.example`.
   scoring/paper config is frozen and hashed (`rules.hash`), and chronological segments (60% train, 20%
   validation, 20% test by time) are reported without refitting on the test segment.
 - Viability thresholds: at least 30 closed paper trades and at least 10 closed trades with positive net PnL
-  in the final test segment, plus comparison to the close-mark baseline when available. Otherwise status is
-  `not_enough_evidence_to_assess_profitability` or a cautious "encouraging sample … not proof". Even a
-  positive status is explicitly `is_proof_of_profitability: false`.
-- The baseline is equal-weight buy-and-hold over locally discovered pools with valid complete OHLCV
-  candles after `first_seen_at`; returns use close marks and a simplified round-trip reduction of
-  `2 × taker_fee_bps + 2 × slippage_bps`. It ignores pool depth/path and is not executable.
+  in the final test segment, plus a comparable close-mark baseline when available. Otherwise status is
+  `not_enough_evidence_to_assess_profitability`, `positive_paper_evidence_but_baseline_not_comparable`, or a
+  cautious "encouraging sample … not proof". Even a positive status is explicitly
+  `is_proof_of_profitability: false`.
+- The baseline is equal-weight buy-and-hold close-mark context over the **exact same evaluation start/end
+  and exact same discovered pool set** as the strategy report. Opening/closing marks are the latest complete
+  observed candle close at or before each boundary, with a simplified round-trip reduction of
+  `2 × taker_fee_bps + 2 × slippage_bps`. It is retrospective, not point-in-time evidence, ignores pool
+  depth/path and is not executable. If any discovered pool lacks usable baseline data (or period/pool set
+  does not match), the comparison is explicitly `NOT_COMPARABLE`/`INSUFFICIENT_DATA` and no excess-return
+  classification is made; exclusions, period, pool IDs and cost assumptions are reported.
 - **Stop-loss check interval:** forward stop-loss is evaluated only when scans/decisions run (effective
   interval shown in UI/API). Price gaps, thin liquidity, blocked sells, or missed scans can breach the
   threshold before the next check. The 14% stop-loss is an unvalidated demo value, not a guarantee.

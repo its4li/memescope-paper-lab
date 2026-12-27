@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from memescope.config import Config, load_config
+from memescope.config import Config, DexScreenerConfig, GeckoTerminalConfig, load_config
 from tests.helpers import raw_config
 
 
@@ -125,3 +125,79 @@ def test_env_override_cannot_enable_llm():
                 "MEMESCOPE_LLM_ENABLED": "true",
             }
         )
+
+
+def test_provider_base_url_accepts_documented_https_urls_and_preserves_paths():
+    gecko = GeckoTerminalConfig(enabled=True, base_url="https://api.geckoterminal.com/api/v2")
+    assert gecko.base_url == "https://api.geckoterminal.com/api/v2"
+    assert GeckoTerminalConfig(enabled=True, base_url="https://api.geckoterminal.com/api/v2/").base_url == (
+        "https://api.geckoterminal.com/api/v2"
+    )
+    assert GeckoTerminalConfig(enabled=True).base_url == "https://api.geckoterminal.com/api/v2"
+
+    dex = DexScreenerConfig(base_url="https://api.dexscreener.com")
+    assert dex.base_url == "https://api.dexscreener.com"
+    assert DexScreenerConfig(base_url="https://api.dexscreener.com/").base_url == "https://api.dexscreener.com"
+    # Legitimate documented base paths are preserved.
+    assert GeckoTerminalConfig(base_url="https://example.com/gecko/v2").base_url == "https://example.com/gecko/v2"
+
+
+def test_provider_base_url_rejects_credentials_and_reports_safe_error():
+    secret = "s3cret-pass"
+    for model in (GeckoTerminalConfig, DexScreenerConfig):
+        with pytest.raises(ValidationError) as exc:
+            model(base_url=f"https://user:{secret}@api.example.com/api/v2")
+        assert "userinfo" in str(exc.value)
+        assert secret not in str(exc.value)
+        assert secret not in repr(exc.value.errors())
+
+
+def test_provider_base_url_rejects_malformed_missing_host_and_non_https_urls():
+    for url in (
+        "http://api.geckoterminal.com/api/v2",
+        "ftp://api.geckoterminal.com/api/v2",
+        "not-a-url",
+    ):
+        with pytest.raises(ValidationError, match="https"):
+            GeckoTerminalConfig(base_url=url)
+
+    for url in (
+        "https://",
+        "https:///api/v2",
+    ):
+        with pytest.raises(ValidationError, match="hostname"):
+            GeckoTerminalConfig(base_url=url)
+
+    for url in (
+        "https://api.geckoterminal.com:not-a-port/api/v2",
+        "https://[::1/api/v2",
+        "https://api gecko.com/api/v2",
+        "https://api.geckoterminal.com\\@evil.example/api/v2",
+    ):
+        with pytest.raises(ValidationError):
+            GeckoTerminalConfig(base_url=url)
+
+    secret = "query-secret"
+    with pytest.raises(ValidationError, match="query or fragment") as exc:
+        GeckoTerminalConfig(base_url=f"https://api.geckoterminal.com/api/v2?key={secret}")
+    assert secret not in str(exc.value)
+    with pytest.raises(ValidationError, match="query or fragment") as exc2:
+        GeckoTerminalConfig(base_url=f"https://api.geckoterminal.com/api/v2#{secret}")
+    assert secret not in str(exc2.value)
+
+    with pytest.raises(ValidationError, match="valid hostname"):
+        GeckoTerminalConfig(base_url="https://bad..host/api/v2")
+    with pytest.raises(ValidationError, match="valid hostname"):
+        GeckoTerminalConfig(base_url="https://-bad.example/api/v2")
+
+
+def test_env_base_url_validation_does_not_expose_credentials():
+    secret = "env-secret"
+    with pytest.raises(ValidationError) as exc:
+        load_config(
+            environ={
+                "MEMESCOPE_ENV": "test",
+                "MEMESCOPE_GECKOTERMINAL_BASE_URL": f"https://user:{secret}@api.geckoterminal.com/api/v2",
+            }
+        )
+    assert secret not in str(exc.value)

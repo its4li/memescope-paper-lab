@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -93,13 +93,24 @@ def test_replay_requires_local_discovery_and_preserves_observation_timestamps(co
     # Non-price discovery fields keep their original observed_at.
     assert second.snapshot.fields["top10_holder_pct"].observed_at == T0
     assert second.snapshot.fields["liquidity_usd"].observed_at == T0
-    # Only the OHLCV close mark is observed at the bucket-close decision time.
+    # The close mark keeps the candle's original local receipt timestamp; the
+    # bucket-close decision time is recorded separately and never overwrites it.
     assert first.snapshot.fields["price_usd"].observed_at == T0
-    assert second.snapshot.fields["price_usd"].observed_at == T0 + timedelta(seconds=300)
+    assert second.snapshot.fields["price_usd"].observed_at == T0
+    assert second.snapshot.fields["price_usd"].source_timestamp == T0
+    assert second.snapshot.raw["replay"]["candle_complete_at"] == to_iso(T0 + timedelta(seconds=300))
+    assert second.snapshot.raw["replay"]["decision_time"] == to_iso(T0 + timedelta(seconds=300))
+    assert second.snapshot.raw["replay"]["ohlcv_observed_at"] == to_iso(T0)
+    assert second.snapshot.raw["replay"]["point_in_time_available"] is True
+    assert second.snapshot.fetched_at == T0
     assert second.snapshot.fields["price_usd"].value == 1.2
     assert "not a guaranteed executable price" in second.snapshot.fields["price_usd"].note
     assert second.snapshot.raw["replay"]["ohlcv_is_discovery_evidence"] is False
     assert second.snapshot.raw["replay"]["price_is_execution_guarantee"] is False
+    decision_snapshot = BacktestEngine(config)._point_in_time_snapshot(
+        second, second.timestamp, second.close
+    )
+    assert decision_snapshot.fields["price_usd"].observed_at == T0
 
     report = BacktestEngine(config).run(bars, allow_provider_history=True)
     assert report["synthetic"] is False
@@ -123,6 +134,117 @@ def test_ohlcv_alone_cannot_be_mistaken_for_a_discovery_record(config):
     )
     assert bars == []
     assert any("REPLAY_NO_LOCAL_DISCOVERY_RECORD" in error for error in errors)
+
+
+def test_candle_received_after_decision_time_cannot_affect_that_decision():
+    decision_time = datetime(2026, 1, 15, 12, 5, tzinfo=timezone.utc)
+    snap = provider_snapshot(observed_at=decision_time - timedelta(minutes=5))
+    # Candle interval closes exactly at 12:05Z, but it was first received at 12:10Z.
+    late_candle = candle_row(
+        snap,
+        candle_at=decision_time - timedelta(seconds=300),
+        observed_at=decision_time + timedelta(seconds=300),
+        close_p=1.2,
+    )
+    bars, errors = build_provider_replay_bars(
+        chain="solana",
+        discoveries=[snap],
+        candles=[late_candle],
+        replay_as_of=decision_time + timedelta(minutes=30),
+    )
+    assert bars == []
+    assert any("REPLAY_CANDLE_OBSERVED_AFTER_DECISION_SKIPPED" in error for error in errors)
+
+    # Boundary checks: available before and exactly at decision time are usable;
+    # received even one second after the decision is not.
+    for offset_seconds, should_include in (
+        (-1, True),
+        (0, True),
+        (1, False),
+    ):
+        received = decision_time + timedelta(seconds=offset_seconds)
+        candle = candle_row(
+            snap,
+            candle_at=decision_time - timedelta(seconds=300),
+            observed_at=received,
+            close_p=1.05,
+        )
+        bars, errors = build_provider_replay_bars(
+            chain="solana",
+            discoveries=[snap],
+            candles=[candle],
+            replay_as_of=decision_time + timedelta(minutes=30),
+        )
+        if should_include:
+            assert len(bars) == 1, errors
+            assert bars[0].timestamp == decision_time
+            assert bars[0].snapshot.fields["price_usd"].observed_at == received
+            assert errors == []
+        else:
+            assert bars == []
+            assert any("REPLAY_CANDLE_OBSERVED_AFTER_DECISION_SKIPPED" in error for error in errors)
+
+    # The 12:05Z decision sees only the earlier candle; the later one arrives at
+    # 12:10Z and must not leak into the 12:05Z bar.
+    earlier_close = candle_row(
+        snap,
+        candle_at=decision_time - timedelta(seconds=300),
+        observed_at=decision_time,
+        close_p=1.0,
+    )
+    later_candle = candle_row(
+        snap,
+        candle_at=decision_time,
+        observed_at=decision_time + timedelta(seconds=300),
+        close_p=1.5,
+    )
+    bars, errors = build_provider_replay_bars(
+        chain="solana",
+        discoveries=[snap],
+        candles=[later_candle, earlier_close],
+        replay_as_of=decision_time + timedelta(minutes=30),
+    )
+    assert errors == []
+    assert [(bar.timestamp, bar.close) for bar in bars] == [
+        (decision_time, 1.0),
+        (decision_time + timedelta(seconds=300), 1.5),
+    ]
+
+
+def test_incomplete_candle_interval_is_rejected_at_decision_time():
+    decision_time = datetime(2026, 1, 15, 12, 5, tzinfo=timezone.utc)
+    snap = provider_snapshot(observed_at=decision_time - timedelta(minutes=5))
+    incomplete = candle_row(
+        snap,
+        candle_at=decision_time - timedelta(seconds=120),
+        observed_at=decision_time,
+        close_p=1.05,
+    )
+    # Bucket closes at 12:05:00 + 180s, after replay_as_of=12:05:00.
+    bars, errors = build_provider_replay_bars(
+        chain="solana",
+        discoveries=[snap],
+        candles=[incomplete],
+        replay_as_of=decision_time,
+    )
+    assert bars == []
+    assert any("REPLAY_CANDLE_FUTURE_BUCKET_SKIPPED" in error for error in errors)
+
+
+def test_retrospective_candle_without_availability_is_not_used_as_pit_data():
+    snap = provider_snapshot(observed_at=T0)
+    retrospective = candle_row(
+        snap, candle_at=T0 - timedelta(seconds=300), observed_at=T0
+    )
+    retrospective["observed_at"] = None
+    bars, errors = build_provider_replay_bars(
+        chain="solana",
+        discoveries=[snap],
+        candles=[retrospective],
+        replay_as_of=T0 + timedelta(seconds=600),
+    )
+    assert bars == []
+    assert any("REPLAY_CANDLE_RETROSPECTIVE_NO_OBSERVED_AT_SKIPPED" in error for error in errors)
 
 
 def test_future_discovery_snapshot_is_not_used_for_earlier_candles():
@@ -316,11 +438,32 @@ def test_baseline_uses_complete_observed_candles_after_local_discovery_only(conf
         _candle("pool2", candle_at=T0 + timedelta(seconds=600), close=0.9, synthetic=True),
         # pool2 wrong chain ignored as a third pool? candles dict has no pool3 -> skipped.
     ]
-    baseline = baseline_report(discoveries, candles, config, as_of)
+    baseline = baseline_report(
+        discoveries,
+        candles,
+        config,
+        as_of,
+        window_start=T0 + timedelta(seconds=300),
+    )
     assert baseline["available"] is True
     assert baseline["execution_quality"] == "close_mark_not_executable"
     assert baseline["pool_count"] == 2
     assert baseline["synthetic"] is True
+    assert baseline["retrospective_close_mark"] is True
+    assert baseline["point_in_time_evidence"] is False
+    comparison = baseline["comparison"]
+    assert comparison["comparable"] is False
+    assert comparison["status"] == "NOT_COMPARABLE"
+    assert comparison["eligible_pool_ids"] == ["solana:pool1", "solana:pool2", "solana:pool3"]
+    assert comparison["included_pool_ids"] == ["solana:pool1", "solana:pool2"]
+    assert comparison["excluded_pool_ids"] == ["solana:pool3"]
+    assert comparison["period"] == {
+        "start": to_iso(T0 + timedelta(seconds=300)),
+        "end": to_iso(as_of),
+    }
+    assert "MISSING_OR_INCOMPLETE_BASELINE_DATA_FOR_POOLS" in comparison["reasons"]
+    assert comparison["cost_assumption"]["round_trip_fee_bps"] == 200.0
+    assert comparison["cost_assumption"]["round_trip_slippage_bps"] == 150.0
     pools = {pool["pool_address"]: pool for pool in baseline["pools"]}
     cost = (2 * 100.0 + 2 * 75.0) / 10000.0
     assert pools["pool1"]["gross_return_pct"] == pytest.approx(20.0)
@@ -400,9 +543,181 @@ def test_viability_requires_sample_and_out_of_sample_evidence_not_profit_claim(c
         generated_at=T0 + timedelta(seconds=100),
         equity_curve=[30.0] + [30.0 + i for i in range(1, 51)],
     )
-    # 50 wins spread across the window: train 30, validation 10, test 10, no baseline available.
+    # 50 wins spread across the window: train 30, validation 10, test 10, no baseline candles -> not comparable.
     assert large["viability"]["closed_trade_count"] == 50
-    assert large["viability"]["status"] == "positive_paper_evidence_but_not_proof"
+    assert large["viability"]["baseline_comparable"] is False
+    assert large["viability"]["status"] == "positive_paper_evidence_but_baseline_not_comparable"
+    assert "BASELINE_NOT_COMPARABLE" in large["viability"]["reasons"]
+    assert large["viability"]["baseline_comparison"]["excess_return_measured"] is False
+    assert large["viability"]["baseline_comparison"]["excess_return_pct_points"] is None
     assert large["viability"]["is_proof_of_profitability"] is False
-    assert "POSITIVE_TEST_SEGMENT" in large["viability"]["reasons"]
     assert any("not proof" in caveat.lower() for caveat in large["viability"]["caveats"])
+
+
+def _winning_trades(count=50, pnl=1.0):
+    trades = []
+    for index in range(count):
+        opened = T0 + timedelta(seconds=index * 2)
+        trades.append(
+            {
+                "id": index + 1,
+                "opened_at": to_iso(opened),
+                "closed_at": to_iso(opened + timedelta(seconds=1)),
+                "realized_pnl_usd": pnl,
+            }
+        )
+    return trades
+
+
+def test_comparable_same_window_same_pool_baseline_supports_excess_return_classification(config):
+    report = _report(
+        config,
+        closed_trades=_winning_trades(),
+        generated_at=T0 + timedelta(seconds=100),
+        equity_curve=[30.0] + [30.0 + i for i in range(1, 51)],
+        candles=[
+            _candle(
+                "pool1",
+                candle_at=T0 - timedelta(seconds=10),
+                observed_at=T0,
+                close=1.0,
+                interval=10,
+            ),
+            _candle(
+                "pool1",
+                candle_at=T0 + timedelta(seconds=40),
+                observed_at=T0 + timedelta(seconds=50),
+                close=1.01,
+                interval=10,
+            ),
+        ],
+    )
+    baseline = report["baseline"]
+    assert baseline["available"] is True
+    assert baseline["comparison"]["comparable"] is True
+    assert baseline["comparison"]["status"] == "COMPARABLE"
+    assert baseline["comparison"]["pool_set_matches"] is True
+    assert baseline["comparison"]["eligible_pool_ids"] == ["solana:pool1"]
+    assert baseline["comparison"]["included_pool_ids"] == ["solana:pool1"]
+    assert baseline["comparison"]["excluded_pool_ids"] == []
+    assert baseline["comparison"]["period"] == {
+        "start": report["window"]["start"],
+        "end": report["window"]["end"],
+    }
+    assert baseline["comparison"]["period_matches_report_window"] is True
+    assert baseline["point_in_time_evidence"] is False
+    assert baseline["retrospective_close_mark"] is True
+    viability = report["viability"]
+    assert viability["baseline_comparable"] is True
+    assert viability["baseline_comparison"]["excess_return_measured"] is True
+    assert viability["baseline_comparison"]["excess_return_pct_points"] > 0
+    assert viability["status"] == "positive_paper_evidence_but_not_proof"
+    assert "STRATEGY_RETURN_EXCEEDS_COMPARABLE_BASELINE" in viability["reasons"]
+
+
+def test_comparable_baseline_with_higher_return_yields_no_excess_return_classification(config):
+    report = _report(
+        config,
+        closed_trades=_winning_trades(pnl=0.01),
+        generated_at=T0 + timedelta(seconds=100),
+        equity_curve=[30.0] + [30.0 + i * 0.01 for i in range(1, 51)],
+        candles=[
+            _candle(
+                "pool1",
+                candle_at=T0 - timedelta(seconds=10),
+                observed_at=T0,
+                close=1.0,
+                interval=10,
+            ),
+            _candle(
+                "pool1",
+                candle_at=T0 + timedelta(seconds=40),
+                observed_at=T0 + timedelta(seconds=50),
+                close=2.0,
+                interval=10,
+            ),
+        ],
+    )
+    assert report["baseline"]["comparison"]["comparable"] is True
+    assert report["viability"]["baseline_comparable"] is True
+    assert report["viability"]["baseline_comparison"]["excess_return_measured"] is True
+    assert report["viability"]["baseline_comparison"]["excess_return_pct_points"] < 0
+    assert report["viability"]["status"] == "no_evidence_of_excess_return_over_close_mark_baseline"
+    assert "STRATEGY_RETURN_DOES_NOT_EXCEED_COMPARABLE_BASELINE" in report["viability"]["reasons"]
+
+
+def test_mismatched_baseline_period_or_pool_set_cannot_yield_excess_return_classification(config):
+    # Period mismatch: baseline computed for a different evaluation start.
+    mismatched_period = baseline_report(
+        [_discovery("pool1")],
+        [
+            _candle(
+                "pool1",
+                candle_at=T0 - timedelta(seconds=110),
+                observed_at=T0 - timedelta(seconds=100),
+                close=1.0,
+                interval=10,
+            ),
+            _candle(
+                "pool1",
+                candle_at=T0 + timedelta(seconds=40),
+                observed_at=T0 + timedelta(seconds=50),
+                close=1.01,
+                interval=10,
+            ),
+        ],
+        config,
+        T0 + timedelta(seconds=100),
+        window_start=T0 - timedelta(seconds=100),
+    )
+    assert mismatched_period["comparison"]["comparable"] is True
+    period_report = _report(
+        config,
+        closed_trades=_winning_trades(),
+        generated_at=T0 + timedelta(seconds=100),
+        equity_curve=[30.0] + [30.0 + i for i in range(1, 51)],
+        baseline_override=mismatched_period,
+    )
+    assert period_report["baseline"]["comparison"]["comparable"] is False
+    assert period_report["baseline"]["comparison"]["period_matches_report_window"] is False
+    assert "BASELINE_PERIOD_DOES_NOT_MATCH_EVALUATION_WINDOW" in period_report["baseline"]["comparison"]["reasons"]
+    assert period_report["viability"]["baseline_comparable"] is False
+    assert period_report["viability"]["status"] == "positive_paper_evidence_but_baseline_not_comparable"
+    assert period_report["viability"]["baseline_comparison"]["excess_return_measured"] is False
+    assert period_report["viability"]["baseline_comparison"]["excess_return_pct_points"] is None
+
+    # Pool-set mismatch: one discovered pool has no baseline data.
+    pool_report = _report(
+        config,
+        discoveries=[_discovery("pool1"), _discovery("pool2")],
+        closed_trades=_winning_trades(),
+        generated_at=T0 + timedelta(seconds=100),
+        equity_curve=[30.0] + [30.0 + i for i in range(1, 51)],
+        candles=[
+            _candle(
+                "pool1",
+                candle_at=T0 - timedelta(seconds=10),
+                observed_at=T0,
+                close=1.0,
+                interval=10,
+            ),
+            _candle(
+                "pool1",
+                candle_at=T0 + timedelta(seconds=40),
+                observed_at=T0 + timedelta(seconds=50),
+                close=1.01,
+                interval=10,
+            ),
+        ],
+    )
+    pool_comparison = pool_report["baseline"]["comparison"]
+    assert pool_report["baseline"]["available"] is True
+    assert pool_comparison["comparable"] is False
+    assert pool_comparison["eligible_pool_ids"] == ["solana:pool1", "solana:pool2"]
+    assert pool_comparison["included_pool_ids"] == ["solana:pool1"]
+    assert pool_comparison["excluded_pool_ids"] == ["solana:pool2"]
+    assert pool_comparison["pool_set_matches"] is False
+    assert "MISSING_OR_INCOMPLETE_BASELINE_DATA_FOR_POOLS" in pool_comparison["reasons"]
+    assert pool_report["viability"]["baseline_comparable"] is False
+    assert pool_report["viability"]["status"] == "positive_paper_evidence_but_baseline_not_comparable"
+    assert pool_report["viability"]["baseline_comparison"]["excess_return_measured"] is False

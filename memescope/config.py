@@ -1,14 +1,65 @@
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def _valid_hostname(hostname: str) -> bool:
+    if not hostname or len(hostname) > 253:
+        return False
+    candidate = hostname[:-1] if hostname.endswith(".") else hostname
+    if not candidate:
+        return False
+    try:
+        ipaddress.ip_address(candidate)
+        return True
+    except ValueError:
+        pass
+    return all(_HOSTNAME_LABEL_RE.fullmatch(label) for label in candidate.split("."))
+
+
+def _validate_https_base_url(value: str) -> str:
+    """Validate a public base URL without ever echoing userinfo in errors."""
+
+    if not isinstance(value, str):
+        raise ValueError("base_url must be an https URL")
+    raw = value.strip()
+    if not raw or len(raw) > 200:
+        raise ValueError("base_url must be an https URL no longer than 200 characters")
+    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F or char == "\\" for char in raw):
+        raise ValueError("base_url must be a well-formed https URL")
+    try:
+        parsed = urlsplit(raw)
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        raise ValueError("base_url must be a well-formed https URL") from None
+    if parsed.scheme.lower() != "https":
+        raise ValueError("base_url must be an https URL")
+    if not parsed.netloc or not hostname:
+        raise ValueError("base_url must include a valid hostname")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("base_url must not include username or password (userinfo)")
+    if not _valid_hostname(hostname):
+        raise ValueError("base_url must include a valid hostname")
+    if parsed.query or parsed.fragment or "?" in raw or "#" in raw:
+        raise ValueError("base_url must not include query or fragment")
+    if ".." in [segment for segment in parsed.path.split("/")]:
+        raise ValueError("base_url path must not contain '..'")
+    return raw.rstrip("/")
+
+
 KNOWN_RISK_FIELDS = {
     "price_usd",
     "liquidity_usd",
@@ -174,7 +225,7 @@ class LLMConfig(BaseModel):
 
 
 class DexScreenerConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     enabled: bool = False
     base_url: str = "https://api.dexscreener.com"
@@ -186,10 +237,7 @@ class DexScreenerConfig(BaseModel):
     @field_validator("base_url")
     @classmethod
     def validate_base_url(cls, value: str) -> str:
-        value = value.rstrip("/")
-        if not value.startswith("https://") or len(value) > 200:
-            raise ValueError("base_url must be an https URL")
-        return value
+        return _validate_https_base_url(value)
 
 
 class GeckoTerminalConfig(BaseModel):
@@ -200,7 +248,7 @@ class GeckoTerminalConfig(BaseModel):
     a hard ceiling of 5 planned requests per minute, including bounded retry attempts.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     enabled: bool = False
     base_url: str = "https://api.geckoterminal.com/api/v2"
@@ -221,10 +269,7 @@ class GeckoTerminalConfig(BaseModel):
     @field_validator("base_url")
     @classmethod
     def validate_base_url(cls, value: str) -> str:
-        value = value.rstrip("/")
-        if not value.startswith("https://") or len(value) > 200:
-            raise ValueError("base_url must be an https URL")
-        return value
+        return _validate_https_base_url(value)
 
     @model_validator(mode="after")
     def validate_geckoterminal_limits(self) -> "GeckoTerminalConfig":
@@ -247,7 +292,7 @@ class GeckoTerminalConfig(BaseModel):
 
 
 class Config(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     app: AppConfig
     paper: PaperConfig

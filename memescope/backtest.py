@@ -32,7 +32,8 @@ BACKTEST_ASSUMPTIONS = [
 
 
 BACKTEST_PROVIDER_ASSUMPTIONS = [
-    "Provider-data replay uses only discovery snapshots observed at or before each bar time and complete OHLCV candles observed at or before that time.",
+    "Provider-data replay admits a bar only when its OHLCV bucket is complete by the decision time and its original local observed_at is at or before that decision time; replay_as_of is only the execution cutoff.",
+    "Candles with candle times but no local observed_at availability timestamp are retrospective-only and are excluded from point-in-time replay instead of inferring a received time.",
     "OHLCV candles are market marks, not guaranteed executable prices: entries/exits are modeled at the next bar's open or an intrabar stop/take-profit level with configured fees and slippage.",
     "OHLCV history does not prove the app discovered a pool in the past; first_seen_at comes only from locally stored discovery observations.",
     "OHLCV calls may skip intervals without swaps, so coverage can be incomplete and gaps are visible as missing bars.",
@@ -384,9 +385,22 @@ class BacktestEngine:
     def _point_in_time_snapshot(
         self, bar: HistoricalBar, timestamp: datetime, close_price: object
     ) -> TokenSnapshot:
-        """Snapshot as known at the close of ``bar``; observations keep their own timestamps."""
+        """Snapshot as known at the close of ``bar``; source observation times are preserved."""
 
-        return self._execution_snapshot(bar, close_price, expected_price_observed_at=timestamp)
+        replay_snapshot = (
+            isinstance(bar.snapshot.raw, dict)
+            and isinstance(bar.snapshot.raw.get("replay"), dict)
+        )
+        if not replay_snapshot:
+            return self._execution_snapshot(bar, close_price, expected_price_observed_at=timestamp)
+        # Provider replay bars carry the candle's original local receipt time. Do
+        # not rewrite it to the decision timestamp; the risk check needs the true
+        # observation time for future/staleness decisions.
+        snapshot = bar.snapshot.model_copy(deep=True)
+        price_field = snapshot.fields["price_usd"].model_copy(deep=True)
+        price_field.value = float(close_price)
+        snapshot.fields["price_usd"] = price_field
+        return snapshot
 
     @staticmethod
     def _execution_snapshot(
@@ -405,9 +419,12 @@ class BacktestEngine:
         snapshot = bar.snapshot.model_copy(deep=True)
         price_field = snapshot.fields["price_usd"].model_copy(deep=True)
         price_field.value = float(execution_price)
-        price_field.observed_at = ensure_utc(expected_price_observed_at)
+        quote_time = ensure_utc(expected_price_observed_at)
+        price_field.observed_at = quote_time
         price_field.verified = True
         snapshot.fields["price_usd"] = price_field
+        # Derived execution view only; the source bar snapshot is never mutated.
+        snapshot.fetched_at = max(ensure_utc(snapshot.fetched_at), quote_time)
         return snapshot
 
     def _append_equity(
