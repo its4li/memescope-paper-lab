@@ -128,6 +128,11 @@ def build_provider_replay_bars(
         seen.add((chain, pool_address, decision_time))
 
         snapshot = discovery.model_copy(deep=True)
+        discovery_fetched_at = ensure_utc(snapshot.fetched_at)
+        # The derived decision-time view is assembled when the bucket closes; its
+        # fetched_at records that assembly time while discovery observed_at and
+        # non-price field timestamps stay untouched.
+        snapshot.fetched_at = decision_time
         price_field = snapshot.fields.get("price_usd")
         note = (
             "OHLCV bucket-close mark overlaid for replay at bucket completion; "
@@ -162,6 +167,8 @@ def build_provider_replay_bars(
         raw["replay"] = {
             "discovery_observed_at": to_iso(discovery.observed_at),
             "discovery_snapshot_observed_at": to_iso(discovery.observed_at),
+            "discovery_fetched_at": to_iso(discovery_fetched_at),
+            "derived_snapshot_fetched_at": to_iso(decision_time),
             "candle_at": to_iso(candle_at),
             "candle_complete_at": to_iso(decision_time),
             "ohlcv_observed_at": to_iso(observed_at),
@@ -171,7 +178,8 @@ def build_provider_replay_bars(
             "note": "OHLCV close mark is not guaranteed executable; local discovery record is required.",
         }
         snapshot.raw = raw
-        # Discovery snapshot-level times stay untouched; only the price mark is new.
+        # Discovery observed_at and non-price field times stay untouched; only the
+        # price mark and derived snapshot assembly time are new.
         bars.append(
             HistoricalBar(
                 timestamp=decision_time,
