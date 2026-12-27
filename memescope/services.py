@@ -249,6 +249,7 @@ class AppServices:
                 if chunk:
                     recent_errors.append(f"scan #{error_row['id']}: {chunk}")
 
+        freshness = self.provider_freshness()
         return {
             "paper_trading_only": True,
             "synthetic": bool(self.provider.synthetic),
@@ -257,6 +258,7 @@ class AppServices:
             "provider": {
                 "name": self.provider.name,
                 "synthetic": bool(self.provider.synthetic),
+                "data_label": self.provider_data_label(),
                 "discovery_scope": self.provider_discovery_scope(),
                 "limits": self.provider_limits(),
             },
@@ -273,7 +275,8 @@ class AppServices:
             "open_position": position_view,
             "equity": self.paper.mark_equity(now, position_view),
             "last_scan": last_scan,
-            "provider_freshness": self.provider_freshness(),
+            "provider_freshness": freshness,
+            "provider_status": freshness,
             "recent_errors": recent_errors[:8],
             "reconciliation": self.paper.reconcile(),
             "scan_interval_seconds": self.config.effective_scan_interval_seconds(),
@@ -298,9 +301,17 @@ class AppServices:
             },
         }
 
+    def provider_data_label(self) -> str:
+        return "SYNTHETIC_FIXTURE" if self.provider.synthetic else "LIVE_PROVIDER_DATA"
+
     def provider_freshness(self) -> dict[str, Any]:
         now = utcnow()
-        latest_row = self.db.fetchone("SELECT MAX(fetched_at) AS latest FROM snapshots")
+        synthetic_flag = 1 if self.provider.synthetic else 0
+        snapshot_source = "synthetic_fixture" if self.provider.synthetic else self.provider.name
+        latest_row = self.db.fetchone(
+            "SELECT MAX(observed_at) AS latest FROM snapshots WHERE source = ? AND synthetic = ?",
+            (snapshot_source, synthetic_flag),
+        )
         latest = latest_row["latest"] if latest_row else None
         age_seconds: int | None = None
         if latest:
@@ -310,8 +321,8 @@ class AppServices:
                 age_seconds = None
         window_start = to_iso(now - timedelta(seconds=60))
         requests_row = self.db.fetchone(
-            "SELECT COUNT(*) AS c FROM provider_requests WHERE requested_at > ?",
-            (window_start,),
+            "SELECT COUNT(*) AS c FROM provider_requests WHERE provider = ? AND requested_at > ?",
+            (self.provider.name, window_start),
         )
         max_requests = (
             int(self.config.app.max_requests_per_minute)
@@ -327,16 +338,112 @@ class AppServices:
                 ),
             )
         )
+        last_scan_row = self.db.fetchone(
+            """
+            SELECT finished_at, started_at, status, error, tokens_seen
+            FROM scans WHERE provider = ? AND synthetic = ? ORDER BY id DESC LIMIT 1
+            """,
+            (self.provider.name, synthetic_flag),
+        )
+        last_success_row = self.db.fetchone(
+            """
+            SELECT finished_at FROM scans
+            WHERE provider = ? AND synthetic = ? AND status = 'COMPLETED' AND finished_at IS NOT NULL
+            ORDER BY id DESC LIMIT 1
+            """,
+            (self.provider.name, synthetic_flag),
+        )
+        last_error_row = self.db.fetchone(
+            """
+            SELECT finished_at, started_at, error FROM scans
+            WHERE provider = ? AND synthetic = ? AND error IS NOT NULL AND error != ''
+            ORDER BY id DESC LIMIT 1
+            """,
+            (self.provider.name, synthetic_flag),
+        )
+        snapshot_count = int(
+            self.db.fetchone(
+                "SELECT COUNT(*) AS c FROM snapshots WHERE source = ? AND synthetic = ?",
+                (snapshot_source, synthetic_flag),
+            )["c"]
+        )
+        raw_count = int(
+            self.db.fetchone(
+                "SELECT COUNT(*) AS c FROM provider_raw_responses WHERE provider = ? AND synthetic = ?",
+                (self.provider.name, synthetic_flag),
+            )["c"]
+        )
+        ohlcv_count = int(
+            self.db.fetchone(
+                "SELECT COUNT(*) AS c FROM ohlcv_candles WHERE provider = ? AND synthetic = ?",
+                (self.provider.name, synthetic_flag),
+            )["c"]
+        )
+        discovery_count = int(
+            self.db.fetchone(
+                "SELECT COUNT(*) AS c FROM pool_discovery WHERE synthetic = ?",
+                (synthetic_flag,),
+            )["c"]
+        )
+        scan_count = int(
+            self.db.fetchone(
+                "SELECT COUNT(*) AS c FROM scans WHERE provider = ? AND synthetic = ?",
+                (self.provider.name, synthetic_flag),
+            )["c"]
+        )
+        is_stale = latest is None or age_seconds is None or age_seconds > self.config.app.stale_after_seconds
+        source_freshness = "NO_DATA" if latest is None else ("STALE" if is_stale else "FRESH")
+        last_error = None
+        last_error_at = None
+        if last_error_row is not None:
+            raw_error = " | ".join(
+                chunk for chunk in str(last_error_row["error"]).split(" | ") if chunk
+            )
+            last_error = " ".join(raw_error.split())[:300] or None
+            last_error_at = last_error_row["finished_at"] or last_error_row["started_at"]
+        last_attempt_at = (
+            (last_scan_row["finished_at"] or last_scan_row["started_at"])
+            if last_scan_row is not None
+            else None
+        )
+        last_success_at = last_success_row["finished_at"] if last_success_row is not None else None
+        coverage_note = (
+            "SYNTHETIC_FIXTURE: latest pools returned by provider are deterministic demo fixtures; "
+            "not live market data and not a complete Solana pool feed."
+            if self.provider.synthetic
+            else "latest pools returned by provider (first page only, up to 20 pools, recent 48h "
+            "window); not complete Solana coverage."
+        )
         return {
             "provider": self.provider.name,
             "synthetic": bool(self.provider.synthetic),
+            "data_label": self.provider_data_label(),
             "latest_snapshot_at": latest,
+            "latest_observation_at": latest,
             "age_seconds": age_seconds,
-            "is_stale": latest is None or age_seconds is None or age_seconds > self.config.app.stale_after_seconds,
+            "is_stale": is_stale,
+            "source_freshness": source_freshness,
             "stale_after_seconds": self.config.app.stale_after_seconds,
             "max_requests_per_minute": max_requests,
+            "recent_provider_requests": int(requests_row["c"]) if requests_row is not None else 0,
             "scan_interval_seconds": self.config.effective_scan_interval_seconds(),
             "discovery_scope": self.provider_discovery_scope(),
+            "last_attempt_at": last_attempt_at,
+            "last_success_at": last_success_at,
+            "last_error_at": last_error_at,
+            "last_error": last_error,
+            "last_scan_returned_count": (
+                int(last_scan_row["tokens_seen"]) if last_scan_row is not None else None
+            ),
+            "record_count": snapshot_count,
+            "record_counts": {
+                "snapshots": snapshot_count,
+                "discovered_pools": discovery_count,
+                "raw_responses": raw_count,
+                "ohlcv_candles": ohlcv_count,
+                "scans": scan_count,
+            },
+            "coverage_note": coverage_note,
         }
 
     def provider_discovery_scope(self) -> str:

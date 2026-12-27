@@ -92,16 +92,31 @@ async function loadDashboard() {
   el("metrics-note").textContent = [metrics.sample_warning, metrics.assumptions_note].filter(Boolean).join(" ");
 
   const freshness = data.provider_freshness || {};
-  const providerName = data.provider ? data.provider.name : "UNKNOWN";
-  const staleBadge = freshness.is_stale
-    ? ' <span class="status-WARN">داده کهنه</span>'
-    : "";
-  el("card-provider").innerHTML =
-    `${esc(providerName)} <span class="muted small">(${data.synthetic ? "SYNTHETIC" : "read-only"})</span>${staleBadge}<br>` +
-    `<span class="muted small">آخرین داده: ${fmtTime(freshness.latest_snapshot_at)}` +
-    `${freshness.age_seconds === null || freshness.age_seconds === undefined ? "" : ` — عمر: ${fmt(freshness.age_seconds, 0)} ثانیه`}</span>`;
-
+  const providerStatus = data.provider_status || freshness;
   const scan = data.last_scan;
+  const providerName = data.provider ? data.provider.name : "UNKNOWN";
+  const dataLabel = providerStatus.data_label || (data.synthetic ? "SYNTHETIC_FIXTURE" : "LIVE_PROVIDER_DATA");
+  const sourceFreshness = providerStatus.source_freshness || "UNKNOWN";
+  const freshnessClass = sourceFreshness === "FRESH" ? "status-PASS" : "status-WARN";
+  const lastErrorHtml = providerStatus.last_error
+    ? `<span class="status-FAIL">${esc(providerStatus.last_error)}</span>` +
+      ` <span class="muted small">${fmtTime(providerStatus.last_error_at)}</span>`
+    : '<span class="status-PASS">ندارد</span>';
+  const returnedCount = providerStatus.last_scan_returned_count !== null &&
+    providerStatus.last_scan_returned_count !== undefined
+    ? providerStatus.last_scan_returned_count
+    : (scan ? scan.tokens_seen : null);
+  el("card-provider").innerHTML =
+    `${esc(providerName)} <span class="muted small">(${esc(dataLabel)})</span>` +
+    ` <span class="${freshnessClass}">${esc(sourceFreshness)}</span><br>` +
+    `<span class="muted small">آخرین مشاهده: ${fmtTime(providerStatus.latest_observation_at)}` +
+    `${providerStatus.age_seconds === null || providerStatus.age_seconds === undefined ? "" : ` — عمر: ${fmt(providerStatus.age_seconds, 0)} ثانیه`}</span><br>` +
+    `<span class="muted small">آخرین موفقیت: ${fmtTime(providerStatus.last_success_at)}</span><br>` +
+    `<span class="muted small">آخرین خطا: ${lastErrorHtml}</span><br>` +
+    `<span class="muted small">تعداد رکوردها: ${fmt(providerStatus.record_count, 0)}</span><br>` +
+    `<span class="muted small">آخرین اسکن: ${fmt(returnedCount, 0)} استخر برگشتی از سرویس‌دهنده</span>` +
+    `<div class="muted small">${esc(providerStatus.coverage_note || "")}</div>`;
+
   el("card-scan").innerHTML = scan
     ? `${esc(SCAN_STATUS_LABELS[scan.status] || scan.status)} <span class="muted small">دیده‌شده: ${fmt(scan.tokens_seen, 0)}</span>`
     : "هنوز اسکنی انجام نشده";

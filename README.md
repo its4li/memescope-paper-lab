@@ -71,13 +71,57 @@ The equivalent runtime-only install is `python -m pip install -r requirements.tx
 python -m memescope
 ```
 
-This binds to `127.0.0.1:8000` by default, starts the background scanner after a one-second delay, and
-opens `http://127.0.0.1:8000/` in your browser. Useful variants:
+This binds to `127.0.0.1:8000` by default and opens `http://127.0.0.1:8000/` in your browser.
+The web app does **not** start an always-running background collector on launch; run a scan from the
+dashboard/API or use the manually started, bounded collection command below. Useful variants:
 
 ```bash
 python -m memescope --no-browser --port 8010
 python -m memescope --host 127.0.0.1
 ```
+
+### One-shot live smoke test (keyless, read-only, one request)
+
+```bash
+python -m memescope.smoke
+```
+
+This performs at most **one** public GET to
+`https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1&include=base_token,quote_token`
+with no API key and no auth headers, no pagination loop, no retry loop (`max_retries=0`), and no OHLCV
+call in smoke mode. It validates the persisted observation through the existing scanner path and prints a
+compact JSON summary containing provider, chain, retrieval time in UTC, number of pools returned by the
+provider and recorded after canonical dedupe, pool identifiers, local/provider data timestamps, required-
+field present/fresh flags, raw response status/hash summary, risk labels, paper reconciliation state,
+current request budget, and the coverage limitation (`latest pools returned by provider`, first page only,
+up to 20 pools, recent 48h window; not complete Solana coverage).
+
+- Default audit DB: `data/memescope-smoke.db` (separate from forward paper data; pass `--db PATH` to use
+  another database, including `data/memescope.db` to feed the dashboard/paper workflow).
+- `--fixture` uses the deterministic demo provider and labels the output `SYNTHETIC_FIXTURE` (never live).
+- Live output is labelled `LIVE_PROVIDER_DATA`; missing fields, malformed JSON, timeouts, HTTP errors and
+  429s are reported concisely with redacted errors and a non-zero exit code where appropriate.
+- Provider attribution: GeckoTerminal / CoinGecko keyless API (`Powered by CoinGecko`). Review the
+  CoinGecko API Terms before extended use; keyless endpoints share an IP-based pool of about 5 calls/minute
+  and are not intended for production or scheduled high-frequency polling.
+
+### Bounded forward paper-data collection (manual start, clean stop)
+
+```bash
+MEMESCOPE_DATA_MODE=geckoterminal MEMESCOPE_GECKOTERMINAL_ENABLED=true \
+  python -m memescope.collect --scans 3
+```
+
+This is a manually started, **bounded** foreground command (default 3 scans, maximum 100). It uses the
+existing scanner with the conservative configured cadence (`effective_scan_interval_seconds`, default
+120 seconds) and the 5 requests/minute keyless budget; `--interval SECONDS` can only lengthen the cadence,
+never shorten it. `--db PATH` overrides the configured forward database. Press `Ctrl+C` or send `SIGTERM`
+to request a clean stop: the in-flight scan completes, the scan lease is released, no new scan starts,
+and a final JSON summary reports how many scans completed. No daemon, scheduler, or automatic collector is
+installed or started on app launch. Each scan records raw responses (with SHA-256), per-field provenance,
+canonical `(chain, pool_address)` discovery with immutable local `first_seen_at`, optional provider
+`pair_created_at`, assessments (including HOLD/REJECT candidates and reasons), and links to the existing
+paper-only simulator. All timestamps are stored in UTC and rendered locally in the UI.
 
 Remote binding is **refused**, not merely discouraged: any non-loopback `bind_host`, or `allow_remote_bind: true`,
 fails configuration validation and startup with a clear error, because this MVP has no authentication layer.
@@ -98,7 +142,10 @@ static proof that no transaction-submitting code path exists. It also covers the
 mocked HTTP transports (rate budget, 429/Retry-After, bounded 5xx retries, 4xx, malformed JSON, incomplete
 pools, duplicate pools, page/limit caps, malformed/future OHLCV candles), raw-response provenance and
 `first_seen_at` immutability, migrations 1→3 and rollback, point-in-time provider replay, baseline/cost
-math, chronological segments, marked-to-market drawdown, exposure, and evidence-viability thresholds.
+math, chronological segments, marked-to-market drawdown, exposure, and evidence-viability thresholds. New
+offline tests cover the one-shot smoke summary, live-vs-synthetic labeling, missing/invalid fields,
+malformed JSON, timeouts, 429 without retry, duplicate pools, UTC timestamps, clean bounded-collection stop,
+provider request-limit enforcement, and provider status fields without making network calls.
 
 ## Architecture
 
@@ -112,7 +159,9 @@ math, chronological segments, marked-to-market drawdown, exposure, and evidence-
 | `memescope/paper.py` | The only execution code: paper orders, fees, slippage, partial fills, ledger, reconciliation |
 | `memescope/backtest.py` | Isolated in-memory historical simulator with strict timestamp ordering |
 | `memescope/scanner.py` | Rate-limited scan coordinator with database lease against duplicate scanners |
-| `memescope/services.py` | Application wiring, views, backtest persistence, exports |
+| `memescope/smoke.py` | One-shot keyless GeckoTerminal read-only smoke command and compact audit summary |
+| `memescope/collect.py` | Manually started bounded forward paper-data collection command with clean stop |
+| `memescope/services.py` | Application wiring, provider status, views, backtest persistence, exports |
 | `memescope/app.py` | FastAPI routes, security headers, local static UI serving |
 | `memescope/templates/`, `memescope/static/` | Persian RTL dashboard |
 
@@ -446,5 +495,14 @@ closed-trades-only drawdown is kept alongside it under `closed_trades_only_max_d
   marks leave equity unavailable instead of guessing. Drawdown uses recorded marks.
 - No notifications/Telegram integration (kept out of scope; the scanner boundary is ready for
   notification-only adapters later).
+- The one-shot smoke command defaults to a separate `data/memescope-smoke.db` audit trail; pass `--db` to
+  merge its observations into the forward paper database. It is a bounded verification, not continuous
+  collection, and live provider responses depend on network availability and keyless rate limits.
+- Bounded collection is manually started and finite (no daemon/service auto-start on app launch); live
+  GeckoTerminal pools usually still fail closed to `HOLD_INSUFFICIENT_DATA` because `new_pools` lacks most
+  critical security fields. That is intentional and is not evidence of profitability.
+- Provider status in the dashboard/API shows last success, last error, latest observation, record counts,
+  source freshness, and a `LIVE_PROVIDER_DATA` vs `SYNTHETIC_FIXTURE` label; it never turns synthetic
+  fixtures into live evidence.
 - The app has no authentication layer; non-loopback binding is refused, not exposed.
 - No LLM, wallet, private key, exchange credential, or live execution path exists.

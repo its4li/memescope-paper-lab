@@ -55,7 +55,9 @@ def create_app(config: Config | None = None, *, start_background: bool | None = 
     resolved = config or load_config()
     resolved.ensure_safe_mode()
     if start_background is None:
-        start_background = resolved.app.environment != "test"
+        # No always-running collector starts automatically on app launch. Use the
+        # dashboard/API scan or the manually started bounded collection command.
+        start_background = False
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -108,6 +110,7 @@ def create_app(config: Config | None = None, *, start_background: bool | None = 
             context={
                 "app_name": resolved.app.name,
                 "synthetic": bool(services(request).provider.synthetic),
+                "data_label": services(request).provider_data_label(),
                 "demo_label": resolved.app.demo_mode_label,
                 "scan_interval_seconds": resolved.effective_scan_interval_seconds(),
                 "provider_name": resolved.data_mode,
@@ -127,6 +130,7 @@ def create_app(config: Config | None = None, *, start_background: bool | None = 
             "provider": {
                 "name": svc.provider.name,
                 "synthetic": bool(svc.provider.synthetic),
+                "data_label": svc.provider_data_label(),
                 "discovery_scope": svc.provider_discovery_scope(),
                 "limits": svc.provider_limits(),
             },

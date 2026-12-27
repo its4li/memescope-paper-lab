@@ -178,6 +178,54 @@ def test_evaluation_endpoints_and_replay_limits_are_reported(config):
         assert "No provider replay bars" in replay.json()["detail"]
 
 
+def test_provider_status_reports_live_vs_synthetic_freshness_errors_and_counts(config):
+    app = create_app(config, start_background=False)
+    with TestClient(app) as client:
+        assert client.get("/api/config").json()["provider"]["data_label"] == "SYNTHETIC_FIXTURE"
+        assert client.post("/api/scans").json()["status"] == "COMPLETED"
+        dashboard = client.get("/api/dashboard").json()
+        status = dashboard["provider_status"]
+        assert dashboard["provider_freshness"] == status
+        assert status["data_label"] == "SYNTHETIC_FIXTURE"
+        assert status["synthetic"] is True
+        assert status["last_success_at"] is not None
+        assert status["last_error"] is None
+        assert status["latest_observation_at"] is not None
+        assert status["record_count"] == 9
+        assert status["record_counts"]["snapshots"] == 9
+        assert status["record_counts"]["scans"] == 1
+        assert status["source_freshness"] in {"FRESH", "STALE"}
+        assert "latest pools returned by provider" in status["coverage_note"]
+
+        app.state.services.db.execute(
+            """
+            INSERT INTO scans(started_at, finished_at, trigger_type, provider, mode, status,
+                              synthetic, tokens_seen, passed, held, rejected, error, meta_json)
+            VALUES (?, ?, 'smoke', 'synthetic_demo', 'DEMO_SYNTHETIC', 'FAILED', 1, 0, 0, 0, 0, ?, '{}')
+            """,
+            ("2026-01-15T12:01:00.000Z", "2026-01-15T12:01:01.000Z", "PROVIDER_TIMEOUT"),
+        )
+        failed_status = client.get("/api/dashboard").json()["provider_status"]
+        assert failed_status["last_error"] == "PROVIDER_TIMEOUT"
+        assert failed_status["last_error_at"] == "2026-01-15T12:01:01.000Z"
+        assert failed_status["last_success_at"] is not None
+
+    live_config = config.model_copy(deep=True)
+    live_config.data_mode = "geckoterminal"
+    live_config.geckoterminal.enabled = True
+    live_app = create_app(live_config, start_background=False)
+    with TestClient(live_app) as live_client:
+        index = live_client.get("/")
+        assert "LIVE_PROVIDER_DATA" in index.text
+        assert live_client.get("/api/config").json()["provider"]["data_label"] == "LIVE_PROVIDER_DATA"
+        live_status = live_client.get("/api/dashboard").json()["provider_status"]
+        assert live_status["data_label"] == "LIVE_PROVIDER_DATA"
+        assert live_status["synthetic"] is False
+        assert live_status["source_freshness"] == "NO_DATA"
+        assert live_status["record_count"] == 0
+        assert live_status["last_error"] is None
+
+
 def test_api_has_no_docs_or_live_order_endpoints(config):
     app = create_app(config, start_background=False)
     with TestClient(app) as client:
