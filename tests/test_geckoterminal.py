@@ -121,8 +121,8 @@ def test_fetch_maps_documented_fields_with_field_provenance():
             return httpx.Response(
                 200,
                 json=ohlcv_payload([
-                    candle(base_ts(0), 1.0, 1.1, 0.9, 1.05, 100.0),
-                    candle(base_ts(300), 1.05, 1.2, 1.0, 1.15, 120.0),
+                    candle(base_ts(-600), 1.0, 1.1, 0.9, 1.05, 100.0),
+                    candle(base_ts(-300), 1.05, 1.2, 1.0, 1.15, 120.0),
                 ]),
             )
         raise AssertionError(f"unexpected request {request.url}")
@@ -197,8 +197,8 @@ def test_fetch_maps_documented_fields_with_field_provenance():
     assert series["synthetic"] is False
     assert series["raw_hash"] == _sha256_text(series_raw_body(batch, "ohlcv"))
     assert len(series["candles"]) == 2
-    assert series["candles"][0]["candle_at"] == to_iso(FIXED_NOW)
-    assert series["candles"][1]["candle_at"] == to_iso(FIXED_NOW + timedelta(seconds=300))
+    assert series["candles"][0]["candle_at"] == to_iso(FIXED_NOW - timedelta(seconds=600))
+    assert series["candles"][1]["candle_at"] == to_iso(FIXED_NOW - timedelta(seconds=300))
     assert "not guaranteed executable" in series["note"]
 
     # Raw responses preserve exact bodies and hashes.
@@ -342,7 +342,9 @@ def test_incomplete_duplicate_and_invalid_pools_are_handled_without_invention():
 
 
 def test_page_cap_and_pool_limit_are_enforced_on_first_page_only():
-    pools = [make_pool(f"P{i}", liquidity=1000.0 + i) for i in range(25)]
+    from memescope.providers.demo import BASE58_ALPHABET
+
+    pools = [make_pool(f"A{BASE58_ALPHABET[i]}", liquidity=1000.0 + i) for i in range(25)]
     payload = new_pools_payload(*pools)
     request_urls: list[str] = []
 

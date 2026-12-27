@@ -65,8 +65,8 @@ def candle_row(
         "observed_at": to_iso(observed_at),
         "interval_seconds": interval_seconds,
         "open": open_p,
-        "high": high_p,
-        "low": low_p,
+        "high": max(high_p, open_p, close_p),
+        "low": min(low_p, open_p, close_p),
         "close": close_p,
         "volume": volume,
     }
