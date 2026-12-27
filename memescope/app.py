@@ -139,6 +139,7 @@ def create_app(config: Config | None = None, *, start_background: bool | None = 
             "scan_interval_seconds": cfg.effective_scan_interval_seconds(),
             "stale_after_seconds": cfg.app.stale_after_seconds,
             "max_tokens_per_scan": cfg.app.max_tokens_per_scan,
+            "max_queue_size": cfg.app.max_queue_size,
             "max_requests_per_minute": cfg.app.max_requests_per_minute,
             "attribution": {
                 "provider": svc.provider.name,

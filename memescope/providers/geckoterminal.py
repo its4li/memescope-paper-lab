@@ -18,10 +18,12 @@ from memescope.providers.base import ProviderBatch
 
 DOCS_URL = "https://docs.coingecko.com/docs/keyless-public-api"
 API_REFERENCE_URL = "https://docs.coingecko.com/demo/reference/latest-pools-network"
+POOL_REFERENCE_URL = "https://docs.coingecko.com/demo/reference/pool-address"
 OHLCV_REFERENCE_URL = "https://docs.coingecko.com/demo/reference/pool-ohlcv-contract-address"
 TERMS_URL = "https://www.coingecko.com/en/api_terms"
 TIMEFRAME_SECONDS = {"minute": 60, "hour": 3600, "day": 86400}
 MAX_RETRY_AFTER_SECONDS = 10.0
+MAX_POOLS_PER_RESPONSE = 500
 
 
 def _number(value: Any, *, allow_zero: bool = True) -> float | None:
@@ -103,6 +105,7 @@ class GeckoTerminalReadOnlyProvider:
         self._sleep_fn = sleep_fn or asyncio.sleep
         self._raw_records: list[dict[str, Any]] = []
         self._requests_used = 0
+        self._request_limit = self.planned_requests
         self._errors: list[str] = []
         self._coverage: dict[str, Any] = {}
         self._now: datetime | None = None
@@ -112,6 +115,7 @@ class GeckoTerminalReadOnlyProvider:
     async def fetch(self, chain: str, limit: int, now: datetime) -> ProviderBatch:
         self._raw_records = []
         self._requests_used = 0
+        self._request_limit = self.planned_requests
         self._errors = []
         self._coverage = {
             "reported_pool_count": 0,
@@ -156,7 +160,7 @@ class GeckoTerminalReadOnlyProvider:
             if payload is not None:
                 snapshots = self._map_new_pools(
                     payload, chain=chain, endpoint=endpoint, params=params,
-                    raw_ref=raw_ref, raw_hash=raw_hash, limit=min(limit, self.config.max_pools_per_page),
+                    raw_ref=raw_ref, raw_hash=raw_hash, limit=limit,
                 )
                 selectable = sorted(
                     snapshots,
@@ -181,6 +185,119 @@ class GeckoTerminalReadOnlyProvider:
             coverage=dict(self._coverage),
         )
 
+    async def refresh_pools(
+        self,
+        chain: str,
+        pool_addresses: list[str],
+        now: datetime,
+        *,
+        request_budget: int,
+    ) -> ProviderBatch:
+        """Refresh specific pools through the documented pool-by-address endpoint."""
+
+        self._raw_records = []
+        self._requests_used = 0
+        self._request_limit = max(0, int(request_budget))
+        self._errors = []
+        self._now = ensure_utc(now)
+        self._coverage = {
+            "reported_pool_count": len(pool_addresses),
+            "reported_pool_ids": [f"{chain}:{address}" for address in pool_addresses],
+            "excluded_pools": [],
+            "overflow_count": 0,
+        }
+        if chain != "solana":
+            return ProviderBatch(
+                snapshots=[], errors=[f"UNSUPPORTED_CHAIN:{chain}"], source=self.name,
+                synthetic=False, requests_used=0, raw_responses=[], ohlcv_series=[],
+                coverage=dict(self._coverage),
+            )
+        if not self.config.enabled:
+            return ProviderBatch(
+                snapshots=[], errors=["GECKOTERMINAL_DISABLED"], source=self.name,
+                synthetic=False, requests_used=0, raw_responses=[], ohlcv_series=[],
+                coverage=dict(self._coverage),
+            )
+        if self._request_limit <= 0:
+            self._errors.append("POOL_REFRESH_REQUEST_BUDGET_EXHAUSTED")
+            return ProviderBatch(
+                snapshots=[], errors=list(self._errors), source=self.name,
+                synthetic=False, requests_used=0, raw_responses=[], ohlcv_series=[],
+                coverage=dict(self._coverage),
+            )
+
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "MemeScopePaperLab/0.2 (read-only; Powered by CoinGecko / GeckoTerminal)",
+        }
+        client_kwargs: dict[str, Any] = {
+            "timeout": httpx.Timeout(self.config.timeout_seconds),
+            "headers": headers,
+            "follow_redirects": False,
+        }
+        if self._transport is not None:
+            client_kwargs["transport"] = self._transport
+        snapshots: list[TokenSnapshot] = []
+        seen_addresses: set[str] = set()
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            for raw_address in pool_addresses:
+                if self._requests_used >= self._request_limit:
+                    break
+                address = str(raw_address).strip()
+                if not address or address in seen_addresses:
+                    continue
+                seen_addresses.add(address)
+                endpoint = f"/networks/{chain}/pools/{address}"
+                params = {"include": "base_token,quote_token"}
+                payload, raw_ref, raw_hash = await self._request_json(
+                    client, kind="pool_refresh", endpoint=endpoint, params=params,
+                )
+                if payload is None:
+                    continue
+                if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+                    self._errors.append(f"POOL_REFRESH_MALFORMED_DATA:{address}")
+                    continue
+                included_by_id: dict[str, dict[str, Any]] = {}
+                included = payload.get("included")
+                if isinstance(included, list):
+                    for item in included:
+                        if (
+                            isinstance(item, dict)
+                            and isinstance(item.get("id"), str)
+                            and isinstance(item.get("attributes"), dict)
+                        ):
+                            included_by_id[item["id"]] = item["attributes"]
+                query = _query_string(params)
+                try:
+                    snapshot = self._map_pool(
+                        payload["data"],
+                        chain=chain,
+                        endpoint=endpoint,
+                        params=params,
+                        query=query,
+                        raw_ref=raw_ref,
+                        raw_hash=raw_hash,
+                        included_by_id=included_by_id,
+                        observation_kind="pool_refresh",
+                    )
+                except ValueError as exc:
+                    self._errors.append(f"POOL_REFRESH_SKIPPED:{address}:{exc}")
+                    continue
+                if snapshot is None or snapshot.pair_address != address:
+                    self._errors.append(f"POOL_REFRESH_IDENTITY_MISMATCH:{address}")
+                    continue
+                snapshots.append(snapshot)
+        return ProviderBatch(
+            snapshots=snapshots,
+            errors=list(self._errors),
+            source=self.name,
+            synthetic=False,
+            requests_used=self._requests_used,
+            raw_responses=list(self._raw_records),
+            ohlcv_series=[],
+            coverage=dict(self._coverage),
+        )
+
     # ---- HTTP with bounded retries and provenance ------------------------
 
     async def _request_json(
@@ -200,14 +317,14 @@ class GeckoTerminalReadOnlyProvider:
         last_ref = ""
         last_hash = ""
         for attempt in range(attempts):
-            if self._requests_used >= self.planned_requests:
+            if self._requests_used >= self._request_limit:
                 self._errors.append(f"{kind.upper()}_REQUEST_BUDGET_EXHAUSTED")
                 return None, last_ref, last_hash
             self._requests_used += 1
             try:
                 response = await client.get(url, params=params)
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
-                if attempt + 1 < attempts:
+                if attempt + 1 < attempts and self._requests_used < self._request_limit:
                     await self._backoff(attempt)
                     continue
                 self._errors.append(
@@ -247,7 +364,7 @@ class GeckoTerminalReadOnlyProvider:
                 return payload, raw_ref, raw_hash
 
             retryable = status == 429 or 500 <= status < 600
-            if retryable and attempt + 1 < attempts:
+            if retryable and attempt + 1 < attempts and self._requests_used < self._request_limit:
                 record["error"] = f"HTTP_{status}_RETRYING"
                 self._raw_records.append(record)
                 delay = self.config.retry_backoff_seconds * (2 ** attempt)
@@ -315,23 +432,22 @@ class GeckoTerminalReadOnlyProvider:
         if not raw_pools:
             self._errors.append("NEW_POOLS_EMPTY")
             return []
-        target = max(0, min(int(limit), self.config.max_pools_per_page, 20))
+        page_limit = max(0, min(int(limit), self.config.max_pools_per_page))
+        overflow_count = max(0, len(raw_pools) - page_limit)
+        self._coverage["overflow_count"] = overflow_count
         snapshots: list[TokenSnapshot] = []
         seen_keys: set[str] = set()
         query = _query_string(params)
         for index, raw_pool in enumerate(raw_pools):
-            if len(snapshots) >= target:
-                remaining = len(raw_pools) - index
-                if remaining > 0:
-                    self._coverage["overflow_count"] = remaining
-                    for overflow_index in range(index, len(raw_pools)):
-                        self._coverage["excluded_pools"].append(
-                            {
-                                "pool_id": reported_pool_ids[overflow_index],
-                                "reason": "PROVIDER_PAGE_OVERFLOW_OR_TOKEN_LIMIT",
-                            }
-                        )
-                    self._errors.append("NEW_POOLS_TRUNCATED_BY_PAGE_OR_TOKEN_LIMIT")
+            if index >= MAX_POOLS_PER_RESPONSE:
+                for overflow_index in range(index, len(raw_pools)):
+                    self._coverage["excluded_pools"].append(
+                        {
+                            "pool_id": reported_pool_ids[overflow_index],
+                            "reason": "PROVIDER_RESPONSE_POOL_CAP_EXCEEDED",
+                        }
+                    )
+                self._errors.append("NEW_POOLS_RESPONSE_CAP_EXCEEDED")
                 break
             try:
                 snapshot = self._map_pool(
@@ -360,6 +476,8 @@ class GeckoTerminalReadOnlyProvider:
                 continue
             seen_keys.add(snapshot.pair_key)
             snapshots.append(snapshot)
+        if overflow_count > 0:
+            self._errors.append("NEW_POOLS_TRUNCATED_BY_PAGE_OR_TOKEN_LIMIT")
         return snapshots
 
     def _map_pool(
@@ -373,6 +491,7 @@ class GeckoTerminalReadOnlyProvider:
         raw_ref: str,
         raw_hash: str,
         included_by_id: dict[str, dict[str, Any]],
+        observation_kind: str = "new_pools",
     ) -> TokenSnapshot | None:
         assert self._now is not None
         now = self._now
@@ -433,7 +552,14 @@ class GeckoTerminalReadOnlyProvider:
                 query=query,
                 raw_hash=raw_hash,
                 source_timestamp=source_timestamp,
-                note=note or f"GeckoTerminal new_pools field; docs: {API_REFERENCE_URL}",
+                note=(
+                    note
+                    or (
+                        f"GeckoTerminal pool-by-address field; docs: {POOL_REFERENCE_URL}"
+                        if observation_kind == "pool_refresh"
+                        else f"GeckoTerminal new_pools field; docs: {API_REFERENCE_URL}"
+                    )
+                ),
             )
 
         price = _number(attrs.get("base_token_price_usd"), allow_zero=False)
@@ -484,7 +610,8 @@ class GeckoTerminalReadOnlyProvider:
 
         raw = {
             "provider": self.name,
-            "documentation": API_REFERENCE_URL,
+            "documentation": POOL_REFERENCE_URL if observation_kind == "pool_refresh" else API_REFERENCE_URL,
+            "observation_kind": observation_kind,
             "chain": chain,
             "pool_id": raw_pool.get("id"),
             "pool_address": pool_address,
@@ -506,7 +633,10 @@ class GeckoTerminalReadOnlyProvider:
             "source_created_at": created_at.isoformat() if created_at else None,
             "source_timestamps_supplied": {"pair_created_at": to_iso(created_at)} if created_at else {},
             "note": (
-                "Discovery feed first page only (up to 20 pools, pools created in provider's recent window); "
+                "Pool-by-address refresh observation from the documented pool endpoint; "
+                "fields absent here stay unknown and fail closed."
+                if observation_kind == "pool_refresh"
+                else "Discovery feed first page only (up to 20 pools, pools created in provider's recent window); "
                 "not complete Solana coverage. Fields absent here stay unknown and fail closed."
             ),
         }

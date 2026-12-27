@@ -357,7 +357,9 @@ def test_page_cap_and_pool_limit_are_enforced_on_first_page_only():
         transport=httpx.MockTransport(handler),
     )
     batch = run(provider.fetch("solana", 100, FIXED_NOW))
-    assert len(batch.snapshots) == 20  # documented page maximum
+    assert len(batch.snapshots) == 25  # oversized responses are mapped, not silently dropped
+    assert batch.coverage["reported_pool_count"] == 25
+    assert batch.coverage["overflow_count"] == 5
     assert batch.requests_used == 1
     assert "NEW_POOLS_TRUNCATED_BY_PAGE_OR_TOKEN_LIMIT" in batch.errors
     assert "page=1" in request_urls[0]
@@ -368,7 +370,8 @@ def test_page_cap_and_pool_limit_are_enforced_on_first_page_only():
         transport=httpx.MockTransport(handler),
     )
     batch_small = run(provider_small.fetch("solana", 3, FIXED_NOW))
-    assert len(batch_small.snapshots) == 3
+    assert len(batch_small.snapshots) == 25
+    assert batch_small.coverage["overflow_count"] == 22
     assert "NEW_POOLS_TRUNCATED_BY_PAGE_OR_TOKEN_LIMIT" in batch_small.errors
 
 
@@ -467,3 +470,43 @@ def test_recorded_ohlcv_observed_at_is_fetch_time_not_candle_time():
     assert series["observed_at"] == to_iso(FIXED_NOW)
     assert series["candles"][0]["candle_at"] == to_iso(FIXED_NOW + timedelta(seconds=-900))
     assert series["candles"][0]["candle_at"] != series["observed_at"]
+
+
+
+def test_pool_refresh_uses_documented_endpoint_and_respects_request_budget():
+    pool_a = make_pool("A", liquidity=50000.0)
+    pool_b = make_pool("B", liquidity=40000.0)
+    addr_a = pool_a["data"]["attributes"]["address"]
+    addr_b = pool_b["data"]["attributes"]["address"]
+    pools_by_address = {addr_a: pool_a, addr_b: pool_b}
+    requests_seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(request)
+        for address, pool in pools_by_address.items():
+            if request.url.path.endswith(f"/networks/solana/pools/{address}"):
+                return httpx.Response(200, json={"data": pool["data"], "included": pool["included"]})
+        return httpx.Response(404, json={"error": "not found"})
+
+    provider = GeckoTerminalReadOnlyProvider(
+        gecko_config(ohlcv_pools_per_scan=0, max_retries=0),
+        transport=httpx.MockTransport(handler),
+    )
+    batch = run(provider.refresh_pools("solana", [addr_a, addr_b], FIXED_NOW, request_budget=1))
+    assert len(requests_seen) == 1
+    request = requests_seen[0]
+    assert request.url.path == f"/api/v2/networks/solana/pools/{addr_a}"
+    assert request.url.params["include"] == "base_token,quote_token"
+    assert batch.requests_used == 1
+    assert len(batch.snapshots) == 1
+    assert batch.snapshots[0].pair_address == addr_a
+    assert batch.snapshots[0].observed_at == FIXED_NOW
+    assert batch.snapshots[0].fields["price_usd"].endpoint == f"/networks/solana/pools/{addr_a}"
+    assert batch.errors == []
+    assert batch.raw_responses[0]["kind"] == "pool_refresh"
+    assert batch.raw_responses[0]["endpoint"] == f"/networks/solana/pools/{addr_a}"
+
+    zero_budget = run(provider.refresh_pools("solana", [addr_a], FIXED_NOW, request_budget=0))
+    assert zero_budget.requests_used == 0
+    assert zero_budget.snapshots == []
+    assert "POOL_REFRESH_REQUEST_BUDGET_EXHAUSTED" in zero_budget.errors

@@ -397,7 +397,7 @@ def test_configured_cap_below_page_size_queues_and_rotates_without_loss(config):
         assert evaluated_now.isdisjoint(evaluated_across_scans)
         evaluated_across_scans |= evaluated_now
     assert evaluated_across_scans == expected_ids
-    assert db.fetchone("SELECT COUNT(*) AS c FROM snapshots")["c"] == 20
+    assert db.fetchone("SELECT COUNT(*) AS c FROM snapshots")["c"] == 80
     assert db.fetchone("SELECT COUNT(*) AS c FROM assessments")["c"] == 20
     assert db.fetchone("SELECT COUNT(*) AS c FROM pool_discovery")["c"] == 20
     assert db.fetchone("SELECT COUNT(DISTINCT first_seen_at) AS c FROM pool_discovery")["c"] == 1
@@ -408,7 +408,7 @@ def test_configured_cap_below_page_size_queues_and_rotates_without_loss(config):
     assert paper.reconcile()["ok"] is True
 
 
-def test_page_overflow_is_reported_as_partial_with_excluded_ids(config):
+def test_page_overflow_is_queued_and_reported_partial(config):
     from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
     from tests.test_geckoterminal import gecko_config
 
@@ -428,22 +428,23 @@ def test_page_overflow_is_reported_as_partial_with_excluded_ids(config):
     assert outcome.errors == []
     assert coverage["returned"] == 25
     assert coverage["evaluated"] == 20
-    assert coverage["queued"] == 0
-    assert coverage["excluded"] == 5
+    assert coverage["queued"] == 5
+    assert coverage["deferred"] == 5
+    assert coverage["excluded"] == 0
     assert coverage["page_overflow"] == 5
     assert coverage["complete"] is False
-    assert "PROVIDER_PAGE_OVERFLOW_EXCLUDED" in coverage["partial_reasons"]
+    assert "CANDIDATES_DEFERRED_TO_QUEUE" in coverage["partial_reasons"]
+    assert "PROVIDER_PAGE_OVERFLOW_QUEUED" in coverage["partial_reasons"]
     assert "NEW_POOLS_TRUNCATED_BY_PAGE_OR_TOKEN_LIMIT" in coverage["warnings"]
     assert set(coverage["returned_pool_ids"]) == expected_ids
-    assert set(coverage["evaluated_pool_ids"]) | set(coverage["excluded_pool_ids"]) == expected_ids
-    assert set(coverage["evaluated_pool_ids"]).isdisjoint(coverage["excluded_pool_ids"])
-    assert len(coverage["excluded_pool_ids"]) == 5
-    assert all(
-        item["reason"] == "PROVIDER_PAGE_OVERFLOW_OR_TOKEN_LIMIT"
-        for item in coverage["excluded_pools"]
-    )
-    assert db.fetchone("SELECT COUNT(*) AS c FROM snapshots")["c"] == 20
+    assert set(coverage["evaluated_pool_ids"]) | set(coverage["deferred_pool_ids"]) == expected_ids
+    assert set(coverage["evaluated_pool_ids"]).isdisjoint(coverage["deferred_pool_ids"])
+    assert len(coverage["deferred_pool_ids"]) == 5
+    assert all(item["reason"] == "EVALUATION_CAP_DEFERRED" for item in coverage["deferred_pools"])
+    assert db.fetchone("SELECT COUNT(*) AS c FROM snapshots")["c"] == 25
     assert db.fetchone("SELECT COUNT(*) AS c FROM assessments")["c"] == 20
+    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_evaluation_queue WHERE status = 'PENDING'")["c"] == 5
+    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_evaluation_queue")["c"] == 25
     assert paper.reconcile()["ok"] is True
 
 
@@ -514,4 +515,614 @@ def test_global_request_budget_covers_ohlcv_retries(config):
     limited = asyncio.run(scanner.run_scan(now=FIXED_NOW + timedelta(seconds=30)))
     assert limited.status == "FAILED"
     assert len(calls) == 3
+    assert paper.reconcile()["ok"] is True
+
+
+
+def _pool_detail_payload(pool):
+    return {"data": pool["data"], "included": pool["included"]}
+
+
+def _gecko_scripted_handler(new_pools_payloads, pool_payloads, calls, *, ohlcv_failures=0):
+    from tests.test_geckoterminal import base_ts, candle, ohlcv_payload
+
+    state = {"discover": 0, "ohlcv_failures": ohlcv_failures}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        calls.append(path)
+        if path.endswith("/new_pools"):
+            index = min(state["discover"], len(new_pools_payloads) - 1)
+            state["discover"] += 1
+            return httpx.Response(200, json=new_pools_payloads[index])
+        if "/ohlcv/" in path:
+            if state["ohlcv_failures"] > 0:
+                state["ohlcv_failures"] -= 1
+                return httpx.Response(503, text="temporary fixture unavailable")
+            return httpx.Response(
+                200,
+                json=ohlcv_payload([candle(base_ts(-900), 1.0, 1.1, 0.9, 1.05, 100.0)]),
+            )
+        for address, pool in pool_payloads.items():
+            if path.endswith(f"/pools/{address}"):
+                return httpx.Response(200, json=_pool_detail_payload(pool))
+        return httpx.Response(404, json={"error": "fixture not found"})
+
+    return handler
+
+
+def test_queue_limit_overflow_is_explicit_and_bounded(config):
+    from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
+    from tests.test_geckoterminal import gecko_config
+
+    config.app.max_tokens_per_scan = 1
+    config.app.max_queue_size = 3
+    pools, payload = _many_pools_payload(5)
+    expected_ids = {f"solana:{pool['data']['attributes']['address']}" for pool in pools}
+    calls: list[str] = []
+    provider = GeckoTerminalReadOnlyProvider(
+        gecko_config(ohlcv_pools_per_scan=0, max_retries=0, max_requests_per_minute=5),
+        transport=httpx.MockTransport(_gecko_scripted_handler([payload], {}, calls)),
+    )
+    db, paper, scanner = build_scanner(config, provider=provider)
+    outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    coverage = outcome.coverage
+    assert outcome.status == "COMPLETED_PARTIAL"
+    assert coverage["returned"] == 5
+    assert coverage["evaluated"] == 1
+    assert coverage["queued"] == 2
+    assert coverage["deferred"] == 2
+    assert coverage["excluded"] == 2
+    assert coverage["complete"] is False
+    assert "QUEUE_LIMIT_EXCEEDED" in coverage["partial_reasons"]
+    evaluated = set(coverage["evaluated_pool_ids"])
+    deferred = set(coverage["deferred_pool_ids"])
+    excluded = set(coverage["excluded_pool_ids"])
+    assert evaluated.isdisjoint(deferred) and evaluated.isdisjoint(excluded)
+    assert deferred.isdisjoint(excluded)
+    assert evaluated | deferred | excluded == expected_ids
+    assert all(item["reason"] == "QUEUE_LIMIT_EXCEEDED" for item in coverage["excluded_pools"])
+    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_evaluation_queue")["c"] == 3
+    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_evaluation_queue WHERE status = 'PENDING'")["c"] == 2
+    assert db.fetchone("SELECT COUNT(*) AS c FROM snapshots")["c"] == 3
+    assert db.fetchone("SELECT COUNT(*) AS c FROM assessments")["c"] == 1
+    assert paper.reconcile()["ok"] is True
+
+
+def test_pending_pool_refreshes_from_pool_endpoint_without_overwriting_history(config):
+    from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
+    from tests.test_geckoterminal import gecko_config, make_pool, new_pools_payload
+
+    config.app.max_tokens_per_scan = 1
+    pools, payload_ab = _many_pools_payload(2)
+    pool_a, pool_b = pools
+    pool_b_addr = pool_b["data"]["attributes"]["address"]
+    pool_b_fresh = make_pool("T2", liquidity=9999.0, price="0.00099", created_at=FIXED_NOW - timedelta(hours=1))
+    pool_c = make_pool("TC", liquidity=1234.0, created_at=FIXED_NOW - timedelta(hours=1))
+    payload_c = new_pools_payload(pool_c)
+    calls: list[str] = []
+    handler = _gecko_scripted_handler(
+        [payload_ab, payload_c],
+        {pool_b_addr: pool_b_fresh},
+        calls,
+    )
+    provider = GeckoTerminalReadOnlyProvider(
+        gecko_config(ohlcv_pools_per_scan=0, max_retries=0, max_requests_per_minute=5),
+        transport=httpx.MockTransport(handler),
+    )
+    db, paper, scanner = build_scanner(config, provider=provider)
+    first = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    assert first.status == "COMPLETED_PARTIAL"
+    assert first.coverage["evaluated_pool_ids"] == [f"solana:{pool_a['data']['attributes']['address']}"]
+    old_row = db.fetchone(
+        "SELECT id, payload_json, observed_at, fetched_at FROM snapshots WHERE scan_id = ? AND pair_address = ?",
+        (first.scan_id, pool_b_addr),
+    )
+    assert old_row is not None
+    discovery_before = db.fetchone(
+        "SELECT first_seen_at, last_seen_at, source_created_at FROM pool_discovery WHERE pool_address = ?",
+        (pool_b_addr,),
+    )
+
+    second_time = FIXED_NOW + timedelta(seconds=200)
+    second = asyncio.run(scanner.run_scan(now=second_time))
+    coverage = second.coverage
+    key_b = f"solana:{pool_b_addr}"
+    assert coverage["refreshed_pool_ids"] == [key_b]
+    assert coverage["refresh_attempted"] == 1
+    assert coverage["refresh_failures"] == []
+    assert key_b in coverage["evaluated_pool_ids"]
+    decision_record = next(
+        item for item in coverage["evaluated_decisions"] if item["pool_id"] == key_b
+    )
+    assert decision_record["decision_mode"] == "POOL_REFRESH"
+    assert decision_record["observed_at"] == to_iso(second_time)
+    assert any(
+        path.endswith(f"/networks/solana/pools/{pool_b_addr}") for path in calls
+    )
+    new_row = db.fetchone(
+        "SELECT id, payload_json, observed_at, fetched_at FROM snapshots WHERE scan_id = ? AND pair_address = ?",
+        (second.scan_id, pool_b_addr),
+    )
+    assert new_row is not None
+    assert int(new_row["id"]) != int(old_row["id"])
+    assert new_row["observed_at"] == to_iso(second_time)
+    assert new_row["observed_at"] != old_row["observed_at"]
+    old_after = db.fetchone(
+        "SELECT id, payload_json, observed_at, fetched_at FROM snapshots WHERE id = ?",
+        (int(old_row["id"]),),
+    )
+    assert dict(old_after) == dict(old_row)
+    assessment = db.fetchone(
+        "SELECT * FROM assessments WHERE scan_id = ? AND pair_address = ?",
+        (second.scan_id, pool_b_addr),
+    )
+    assert assessment is not None
+    assert int(assessment["snapshot_id"]) == int(new_row["id"])
+    assert decision_record["snapshot_id"] == int(new_row["id"])
+    assert decision_record["assessment_id"] == int(assessment["id"])
+    discovery_after = db.fetchone(
+        "SELECT first_seen_at, last_seen_at, source_created_at FROM pool_discovery WHERE pool_address = ?",
+        (pool_b_addr,),
+    )
+    assert discovery_after["first_seen_at"] == discovery_before["first_seen_at"]
+    assert discovery_after["first_seen_at"] == to_iso(FIXED_NOW)
+    assert discovery_after["last_seen_at"] == to_iso(second_time)
+    assert discovery_after["source_created_at"] == discovery_before["source_created_at"]
+    assert db.fetchone("SELECT COUNT(*) AS c FROM trades")["c"] == 0
+    assert paper.reconcile()["ok"] is True
+
+
+class _RefreshFixtureProvider:
+    name = "refresh_fixture_synthetic"
+    synthetic = True
+    planned_requests = 1
+
+    def __init__(self, fetch_results, refresh_result, calls):
+        self.fetch_results = list(fetch_results)
+        self.refresh_result = refresh_result
+        self.calls = calls
+
+    async def fetch(self, chain, limit, now):
+        self.calls.append(("fetch", now))
+        result = self.fetch_results.pop(0)
+        if callable(result):
+            result = result(now)
+        return ProviderBatch(
+            snapshots=list(result.snapshots),
+            errors=list(result.errors),
+            source=self.name,
+            synthetic=True,
+            requests_used=1,
+            raw_responses=list(result.raw_responses),
+            ohlcv_series=list(result.ohlcv_series),
+            coverage=dict(result.coverage),
+        )
+
+    async def refresh_pools(self, chain, pool_addresses, now, *, request_budget):
+        self.calls.append(("refresh", list(pool_addresses), now, request_budget))
+        result = self.refresh_result
+        if callable(result):
+            result = result(chain, pool_addresses, now, request_budget)
+        return ProviderBatch(
+            snapshots=list(result.snapshots),
+            errors=list(result.errors),
+            source=self.name,
+            synthetic=True,
+            requests_used=1,
+            raw_responses=list(result.raw_responses),
+            ohlcv_series=list(result.ohlcv_series),
+            coverage=dict(result.coverage),
+        )
+
+
+def _demo_snapshot(symbol: str, now):
+    from memescope.providers.demo import build_demo_snapshots
+
+    return next(item for item in build_demo_snapshots(now=now) if item.symbol == symbol)
+
+
+def _pending_good_setup(config, refresh_result, now2):
+    from tests.helpers import at
+    from memescope.providers.demo import build_demo_snapshots
+
+    config.app.max_tokens_per_scan = 1
+    calls: list[object] = []
+    rug1 = _demo_snapshot("SYN-RUG", FIXED_NOW)
+    good_old = _demo_snapshot("SYN-GOOD", FIXED_NOW)
+    rug2 = _demo_snapshot("SYN-RUG", now2)
+    good_fresh = at(_demo_snapshot("SYN-GOOD", now2), now2)
+    first_batch = ProviderBatch(
+        snapshots=[rug1, good_old],
+        errors=[],
+        source=_RefreshFixtureProvider.name,
+        synthetic=True,
+        requests_used=1,
+    )
+    second_batch = ProviderBatch(
+        snapshots=[rug2],
+        errors=[],
+        source=_RefreshFixtureProvider.name,
+        synthetic=True,
+        requests_used=1,
+    )
+    provider = _RefreshFixtureProvider(
+        [first_batch, second_batch],
+        refresh_result(good_fresh) if callable(refresh_result) else refresh_result,
+        calls,
+    )
+    db, paper, scanner = build_scanner(config, provider=provider)
+    first = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    second = asyncio.run(scanner.run_scan(now=now2))
+    return db, paper, scanner, provider, calls, first, second, rug1, good_old, good_fresh
+
+
+def test_failed_refresh_keeps_pool_hold_and_cannot_open_paper_position(config):
+    from memescope.risk import RiskEngine
+
+    now2 = FIXED_NOW + timedelta(seconds=20)
+    failure_batch = ProviderBatch(
+        snapshots=[],
+        errors=["POOL_REFRESH_HTTP_503_AFTER_1_ATTEMPTS"],
+        source=_RefreshFixtureProvider.name,
+        synthetic=True,
+        requests_used=1,
+    )
+    db, paper, scanner, provider, calls, first, second, rug1, good_old, good_fresh = (
+        _pending_good_setup(config, failure_batch, now2)
+    )
+    assert first.status == "COMPLETED_PARTIAL"
+    assert paper.get_open_position() is None
+    fetch_calls = [item for item in calls if item[0] == "fetch"]
+    assert len(fetch_calls) == 2
+    refresh_calls = [item for item in calls if item[0] == "refresh"]
+    assert len(refresh_calls) == 1
+    assert refresh_calls[0][1] == [good_old.pair_address]
+    assert second.coverage["refresh_failed_pool_ids"] == [good_old.pair_key]
+    assert second.coverage["refreshed_pool_ids"] == []
+    assert "PENDING_REFRESH_FAILURES" in second.coverage["partial_reasons"]
+    assert paper.get_open_position() is None
+    assert db.fetchone("SELECT COUNT(*) AS c FROM trades")["c"] == 0
+    assessment = db.fetchone(
+        "SELECT * FROM assessments WHERE scan_id = ? AND pair_address = ?",
+        (second.scan_id, good_old.pair_address),
+    )
+    assert assessment is not None
+    assert assessment["label"] == "HOLD_INSUFFICIENT_DATA"
+    import json
+
+    reasons = json.loads(assessment["reasons_json"])
+    assert "PENDING_REFRESH_FAILED" in reasons
+    assert any("REFRESH_FAILURE" in reason for reason in reasons)
+    snap_row = db.fetchone(
+        "SELECT * FROM snapshots WHERE id = ?", (int(assessment["snapshot_id"]),)
+    )
+    assert snap_row["observed_at"] == to_iso(FIXED_NOW)
+    old_fresh_at_now2 = RiskEngine(config).assess(good_old, now2)
+    assert old_fresh_at_now2.label == "PAPER_BUY_CANDIDATE"
+    assert paper.reconcile()["ok"] is True
+
+
+def test_valid_fresh_refresh_can_open_paper_position_and_records_snapshot_version(config):
+    from tests.helpers import at
+
+    def fresh_batch(snapshot):
+        return ProviderBatch(
+            snapshots=[snapshot],
+            errors=[],
+            source=_RefreshFixtureProvider.name,
+            synthetic=True,
+            requests_used=1,
+        )
+
+    now2 = FIXED_NOW + timedelta(seconds=20)
+    db, paper, scanner, provider, calls, first, second, rug1, good_old, good_fresh = (
+        _pending_good_setup(config, fresh_batch, now2)
+    )
+    assert first.status == "COMPLETED_PARTIAL"
+    assert paper.get_open_position() is None
+    assert good_fresh.pair_address == good_old.pair_address
+    assert second.coverage["refreshed_pool_ids"] == [good_old.pair_key]
+    assert good_old.pair_address in second.coverage["evaluated_pool_ids"][0]
+    decision_record = second.coverage["evaluated_decisions"][0]
+    assert decision_record["decision_mode"] == "POOL_REFRESH"
+    assert decision_record["label"] == "PAPER_BUY_CANDIDATE"
+    opened = paper.get_open_position()
+    assert opened is not None
+    assert opened["position"]["symbol"] == "SYN-GOOD"
+    trade = opened["trade"]
+    assert int(trade["entry_assessment_id"]) == decision_record["assessment_id"]
+    position = db.fetchone(
+        "SELECT entry_snapshot_id, entry_assessment_id FROM positions WHERE status = 'OPEN'"
+    )
+    assert int(position["entry_snapshot_id"]) == decision_record["snapshot_id"]
+    new_snapshot = db.fetchone(
+        "SELECT * FROM snapshots WHERE id = ?", (decision_record["snapshot_id"],)
+    )
+    assert new_snapshot["observed_at"] == to_iso(now2)
+    old_snapshot = db.fetchone(
+        "SELECT * FROM snapshots WHERE scan_id = ? AND pair_address = ?",
+        (first.scan_id, good_old.pair_address),
+    )
+    assert int(old_snapshot["id"]) != int(new_snapshot["id"])
+    assert old_snapshot["observed_at"] == to_iso(FIXED_NOW)
+    assert paper.reconcile()["ok"] is True
+
+
+def test_future_refreshed_snapshot_never_changes_earlier_replay_decision(config):
+    import json
+
+    from memescope.models import TokenSnapshot
+    from memescope.replay import build_provider_replay_bars
+
+    def fresh_batch(snapshot):
+        updated = snapshot.model_copy(deep=True)
+        updated.fields["liquidity_usd"].value = 99999.0
+        updated.fields["price_usd"].value = 0.00099
+        return ProviderBatch(
+            snapshots=[updated],
+            errors=[],
+            source=_RefreshFixtureProvider.name,
+            synthetic=True,
+            requests_used=1,
+        )
+
+    now2 = FIXED_NOW + timedelta(seconds=20)
+    db, paper, scanner, provider, calls, first, second, rug1, good_old, good_fresh = (
+        _pending_good_setup(config, fresh_batch, now2)
+    )
+    old_row = db.fetchone(
+        "SELECT * FROM snapshots WHERE scan_id = ? AND pair_address = ?",
+        (first.scan_id, good_old.pair_address),
+    )
+    new_row = db.fetchone(
+        "SELECT * FROM snapshots WHERE scan_id = ? AND pair_address = ?",
+        (second.scan_id, good_old.pair_address),
+    )
+    assert old_row is not None and new_row is not None
+    assert old_row["observed_at"] == to_iso(FIXED_NOW)
+    assert new_row["observed_at"] == to_iso(now2)
+    assert int(old_row["id"]) != int(new_row["id"])
+    decision_record = next(
+        item for item in second.coverage["evaluated_decisions"]
+        if item["pool_id"] == good_old.pair_key
+    )
+    assert decision_record["snapshot_id"] == int(new_row["id"])
+    db_assessment = db.fetchone(
+        "SELECT snapshot_id, label FROM assessments WHERE id = ?",
+        (decision_record["assessment_id"],),
+    )
+    assert int(db_assessment["snapshot_id"]) == int(new_row["id"])
+    assert db_assessment["label"] == "PAPER_BUY_CANDIDATE"
+
+    discoveries = [
+        TokenSnapshot.model_validate(json.loads(row["payload_json"]))
+        for row in db.fetchall(
+            "SELECT payload_json FROM snapshots WHERE chain = ? AND pair_address = ? ORDER BY id ASC",
+            (good_old.chain, good_old.pair_address),
+        )
+    ]
+    candle_at = FIXED_NOW - timedelta(seconds=300)
+    candle = {
+        "chain": good_old.chain,
+        "pool_address": good_old.pair_address,
+        "token_address": good_old.token_address,
+        "provider": good_old.source,
+        "synthetic": bool(good_old.synthetic),
+        "candle_at": to_iso(candle_at),
+        "observed_at": to_iso(FIXED_NOW),
+        "interval_seconds": 300,
+        "open": 1.0,
+        "high": 1.1,
+        "low": 0.9,
+        "close": 1.05,
+        "volume": 100.0,
+        "provider_timestamp": None,
+        "raw_hash": None,
+        "endpoint": None,
+    }
+    bars, errors = build_provider_replay_bars(
+        chain=good_old.chain,
+        discoveries=discoveries,
+        candles=[candle],
+        replay_as_of=now2 + timedelta(seconds=60),
+    )
+    assert errors == []
+    assert len(bars) == 1
+    replay_snapshot = bars[0].snapshot
+    assert replay_snapshot.raw["replay"]["discovery_observed_at"] == to_iso(FIXED_NOW)
+    assert replay_snapshot.fields["liquidity_usd"].value == good_old.fields["liquidity_usd"].value
+    assert replay_snapshot.fields["liquidity_usd"].value != 99999.0
+
+
+def test_global_budget_refreshes_pending_pools_without_exceeding_five_per_minute(config):
+    from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
+    from tests.test_geckoterminal import gecko_config, make_pool, new_pools_payload
+
+    # Scan 1 returns 25 pools (more than the documented 20), cap 20 -> 5 pending.
+    pools, payload_25 = _many_pools_payload(25)
+    expected_ids = {f"solana:{pool['data']['attributes']['address']}" for pool in pools}
+    refresh_map = {
+        pool["data"]["attributes"]["address"]: pool for pool in pools
+    }
+    pool_d = make_pool("TD", liquidity=2222.0, created_at=FIXED_NOW - timedelta(hours=1))
+    pool_d2 = make_pool("TE", liquidity=3333.0, created_at=FIXED_NOW - timedelta(hours=1))
+    payload_d = new_pools_payload(pool_d)
+    payload_d2 = new_pools_payload(pool_d2)
+    calls: list[str] = []
+    handler = _gecko_scripted_handler(
+        [payload_25, payload_d, payload_d2],
+        refresh_map,
+        calls,
+    )
+    provider = GeckoTerminalReadOnlyProvider(
+        gecko_config(ohlcv_pools_per_scan=0, max_retries=0, max_requests_per_minute=5),
+        transport=httpx.MockTransport(handler),
+    )
+    db, paper, scanner = build_scanner(config, provider=provider)
+
+    first = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    assert first.coverage["returned"] == 25
+    assert first.coverage["evaluated"] == 20
+    assert first.coverage["deferred"] == 5
+    calls_after_first = len(calls)
+    assert calls_after_first == 1
+    pending_after_first = db.fetchall(
+        "SELECT * FROM pool_evaluation_queue WHERE status = 'PENDING' ORDER BY queued_at, id"
+    )
+    assert len(pending_after_first) == 5
+    first_seen_by_pool = {
+        row["pool_address"]: row["first_seen_at"]
+        for row in db.fetchall("SELECT pool_address, first_seen_at FROM pool_discovery")
+    }
+
+    second = asyncio.run(scanner.run_scan(now=FIXED_NOW + timedelta(seconds=61)))
+    second_calls = len(calls) - calls_after_first
+    window_second = db.fetchone(
+        "SELECT COUNT(*) AS c FROM provider_requests WHERE requested_at > ?",
+        (to_iso(FIXED_NOW + timedelta(seconds=1)),),
+    )["c"]
+    assert window_second <= 5
+    assert second_calls == 5  # 1 new_pools + 4 pending-pool refreshes this minute
+    assert second.coverage["returned"] == 1
+    assert second.coverage["refresh_attempted"] == 4
+    assert len(second.coverage["refreshed_pool_ids"]) == 4
+    assert second.coverage["refresh_deferred"] == 1
+    assert "REFRESH_RATE_BUDGET_DEFERRED" in second.coverage["partial_reasons"]
+    assert any(
+        item["reason"] == "REFRESH_RATE_BUDGET_DEFERRED"
+        for item in second.coverage["deferred_pools"]
+    )
+    deferred_row = db.fetchone(
+        """
+        SELECT * FROM pool_evaluation_queue
+        WHERE status = 'PENDING' AND last_reason = 'REFRESH_RATE_BUDGET_DEFERRED'
+        """
+    )
+    assert deferred_row is not None
+    # Old pending pools got 4 refresh slots, and the newly returned pool was still evaluated.
+    evaluated_second = set(second.coverage["evaluated_pool_ids"])
+    assert f"solana:{pool_d['data']['attributes']['address']}" in evaluated_second
+    assert len(evaluated_second) == 5
+    assert second.coverage["excluded"] == 0
+
+    third = asyncio.run(scanner.run_scan(now=FIXED_NOW + timedelta(seconds=122)))
+    assert third.coverage["refresh_attempted"] == 1
+    assert third.coverage["refreshed_pool_ids"] == [f"solana:{deferred_row['pool_address']}"]
+    assert third.coverage["queued"] == 0
+    assert f"solana:{pool_d2['data']['attributes']['address']}" in third.coverage["evaluated_pool_ids"]
+    total_calls_third = len(calls)
+    window_third = db.fetchone(
+        "SELECT COUNT(*) AS c FROM provider_requests WHERE requested_at > ?",
+        (to_iso(FIXED_NOW + timedelta(seconds=62)),),
+    )["c"]
+    assert window_third <= 5
+    assert total_calls_third == 8  # 1 + (1 new_pools + 4 refreshes) + (1 new_pools + 1 refresh)
+    # Every unique pool appears once in the durable queue (no duplicate enqueue).
+    duplicate_check = db.fetchone(
+        """
+        SELECT COUNT(*) AS c FROM (
+            SELECT provider, chain, pool_address, COUNT(*) AS n
+            FROM pool_evaluation_queue GROUP BY provider, chain, pool_address HAVING n > 1
+        )
+        """
+    )["c"]
+    assert duplicate_check == 0
+    queue_addresses = {
+        row["pool_address"] for row in db.fetchall("SELECT pool_address FROM pool_evaluation_queue")
+    }
+    assert queue_addresses == set(address for address in refresh_map) | {
+        pool_d["data"]["attributes"]["address"],
+        pool_d2["data"]["attributes"]["address"],
+    }
+    for address, first_seen in first_seen_by_pool.items():
+        row = db.fetchone("SELECT first_seen_at FROM pool_discovery WHERE pool_address = ?", (address,))
+        assert row["first_seen_at"] == first_seen
+    assert paper.reconcile()["ok"] is True
+
+
+def test_gecko_request_budget_counts_discovery_ohlcv_retries_and_pending_refresh(config):
+    from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
+    from tests.test_geckoterminal import gecko_config, make_pool, new_pools_payload
+
+    config.app.max_tokens_per_scan = 1
+    pools, payload_two = _many_pools_payload(2)
+    pool_b = pools[1]
+    pool_b_addr = pool_b["data"]["attributes"]["address"]
+    pool_c = make_pool("TC", liquidity=1234.0, created_at=FIXED_NOW - timedelta(hours=1))
+    payload_c = new_pools_payload(pool_c)
+    calls: list[str] = []
+    handler = _gecko_scripted_handler(
+        [payload_two, payload_c],
+        {pool_b_addr: pool_b},
+        calls,
+        ohlcv_failures=1,  # first OHLCV request gets a 503 then retries
+    )
+    # Make the provider's retry sleep instant in the test.
+    class _NoWait:
+        async def __call__(self, _seconds):
+            return None
+
+    provider = GeckoTerminalReadOnlyProvider(
+        gecko_config(ohlcv_pools_per_scan=1, max_retries=1, max_requests_per_minute=5),
+        transport=httpx.MockTransport(handler),
+        sleep_fn=_NoWait(),
+    )
+    db, paper, scanner = build_scanner(config, provider=provider)
+    first = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    assert first.status == "COMPLETED_PARTIAL"
+    calls_first = len(calls)
+    assert calls_first <= 4
+    second = asyncio.run(scanner.run_scan(now=FIXED_NOW + timedelta(seconds=61)))
+    second_calls = len(calls) - calls_first
+    reserved_second_minute = db.fetchone(
+        "SELECT COUNT(*) AS c FROM provider_requests WHERE requested_at > ?",
+        (to_iso(FIXED_NOW + timedelta(seconds=1)),),
+    )["c"]
+    assert second_calls <= reserved_second_minute <= 5
+    assert any("/ohlcv/" in path for path in calls)
+    assert any(path.endswith(f"/networks/solana/pools/{pool_b_addr}") for path in calls)
+    assert second.coverage["refresh_attempted"] == 1
+    assert second.coverage["refreshed_pool_ids"] == [f"solana:{pool_b_addr}"]
+    assert paper.reconcile()["ok"] is True
+
+
+
+def test_stale_refresh_cannot_open_paper_position(config):
+    now2 = FIXED_NOW + timedelta(seconds=20)
+    stale_time = now2 - timedelta(seconds=200)
+
+    def stale_batch(_snapshot):
+        return ProviderBatch(
+            snapshots=[_demo_snapshot("SYN-GOOD", stale_time)],
+            errors=[],
+            source=_RefreshFixtureProvider.name,
+            synthetic=True,
+            requests_used=1,
+        )
+
+    db, paper, scanner, provider, calls, first, second, rug1, good_old, good_fresh = (
+        _pending_good_setup(config, stale_batch, now2)
+    )
+    assert first.status == "COMPLETED_PARTIAL"
+    assert second.coverage["refreshed_pool_ids"] == [good_old.pair_key]
+    assert second.coverage["refresh_failures"] == []
+    decision_record = next(
+        item for item in second.coverage["evaluated_decisions"]
+        if item["pool_id"] == good_old.pair_key
+    )
+    assert decision_record["decision_mode"] == "POOL_REFRESH"
+    assert decision_record["label"] == "HOLD_INSUFFICIENT_DATA"
+    assert paper.get_open_position() is None
+    assert db.fetchone("SELECT COUNT(*) AS c FROM trades")["c"] == 0
+    new_snapshot = db.fetchone(
+        "SELECT * FROM snapshots WHERE scan_id = ? AND pair_address = ?",
+        (second.scan_id, good_old.pair_address),
+    )
+    assert new_snapshot["observed_at"] == to_iso(stale_time)
+    old_snapshot = db.fetchone(
+        "SELECT * FROM snapshots WHERE scan_id = ? AND pair_address = ?",
+        (first.scan_id, good_old.pair_address),
+    )
+    assert old_snapshot["observed_at"] == to_iso(FIXED_NOW)
     assert paper.reconcile()["ok"] is True

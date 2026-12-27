@@ -148,8 +148,10 @@ math, chronological segments, marked-to-market drawdown, exposure, and evidence-
 offline tests cover the one-shot smoke summary, live-vs-synthetic labeling, missing/invalid fields,
 malformed JSON, timeouts, 429 without retry, duplicate pools, UTC timestamps, clean bounded-collection stop,
 provider request-limit enforcement, provider status fields, full 20-pool page processing, configured-cap
-queue rotation, page overflow accounting, and global request-budget coverage across new_pools + multiple
-OHLCV endpoints without making network calls.
+queue rotation, oversized-page overflow queueing, bounded queue-limit exclusions, pending-pool refresh via
+the documented pool-by-address endpoint, failed/stale refresh fail-closed paper rules, snapshot-version
+history and replay isolation, and global request-budget coverage across new_pools + pending refreshes +
+multiple OHLCV endpoints and retries without making network calls.
 
 ## Architecture
 
@@ -276,23 +278,33 @@ Official documentation was checked before implementation:
 Implemented adapter behavior (no API key, no sign-up, read-only GET only):
 
 - **Conservative global request budget:** default `max_requests_per_minute: 5`, `max_retries: 1`,
-  `ohlcv_pools_per_scan: 1`. One budget covers all endpoints used by a scan (`new_pools` plus every OHLCV
-  call, including bounded retries): the upper-bound planned requests `(1 + ohlcv_pools_per_scan) ×
-  (1 + max_retries)` (default 4) are reserved in SQLite before fetching and must fit within the 5/minute
-  cap. The adapter also refuses to exceed its planned request budget at runtime. Config validation rejects a
-  plan above the cap. `base_url` is structurally validated as an HTTPS URL with a valid hostname and
+  `ohlcv_pools_per_scan: 1`. One budget covers all endpoints used by a scan (`new_pools`, every OHLCV
+  call, pending-pool refreshes, and bounded retries): base planned requests `(1 + ohlcv_pools_per_scan) ×
+  (1 + max_retries)` (default 4) are reserved in SQLite before fetching, and pending-refresh requests are
+  reserved from the remaining per-minute capacity. The adapter also refuses to exceed its per-fetch request
+  budget at runtime, including refresh calls. Config validation rejects a base plan above the cap. `base_url`
+  is structurally validated as an HTTPS URL with a valid hostname and
   optional base path; userinfo (`user:password@`), query strings and fragments are rejected so credentials
   cannot leak into requests or stored provenance, and validation errors do not echo the rejected URL.
 - **Refresh/pacing and queue rotation:** `refresh_seconds: 120` is the minimum background scan interval in
   GeckoTerminal mode (`effective_scan_interval_seconds = max(app.scan_interval_seconds, refresh_seconds)`).
-  Manual scans are still subject to the persistent per-minute request budget. The OHLCV set is selected
-  deterministically from the highest observed-liquidity pools on page 1; only `ohlcv_pools_per_scan` pools
-  get OHLCV calls. `max_tokens_per_scan` now defaults to 20 so a full documented `new_pools` page is evaluated
-  without truncation. If it is configured below the returned page size, or the provider returns more than
-  the documented page/configured limit, the remainder is explicitly queued in `pool_evaluation_queue` with
-  stable pool IDs and reasons and rotated across later scans (least-evaluated first) without extra provider
-  requests or silent loss. Scan results include `coverage` counts and IDs for `returned`, `evaluated`,
-  `queued`/`deferred`, and `excluded`; a scan with deferred or overflow candidates is
+  Manual scans are still subject to the persistent per-minute request budget.
+  `max_tokens_per_scan` defaults to 20 so a full documented `new_pools` page is evaluated without truncation.
+  Oversized provider responses are mapped defensively rather than silently dropped; every returned pool is
+  evaluated, durably queued/deferred, or explicitly excluded with a stable pool ID and reason. The queue is
+  bounded by `app.max_queue_size` (default 200); if capacity is full, excess candidates are reported as
+  excluded with `QUEUE_LIMIT_EXCEEDED` instead of growing the queue without bound or dropping them silently.
+  Deferred pools rotate FIFO across later scans without extra discovery calls or duplicate queue rows.
+  When a pending pool is selected and is not present in the current `new_pools` response, the adapter
+  refreshes it through the documented keyless pool-by-address endpoint
+  (`GET /networks/{network}/pools/{address}?include=base_token,quote_token`) within the same global
+  request/minute budget. If the budget cannot refresh every selected pending pool, the remainder stays
+  queued with `REFRESH_RATE_BUDGET_DEFERRED`; failed refreshes fail closed to HOLD/REJECT with an explicit
+  reason and cannot open a paper position from stale evidence. Every new observation is appended as a new
+  snapshot version (old rows are never overwritten), while `first_seen_at` stays immutable and replay only
+  uses snapshots available at or before each decision time. Scan results include `coverage` counts and IDs
+  for `returned`, `evaluated`, `queued`/`deferred`, and `excluded`, plus refresh/decision snapshot-version
+  records; a scan with deferred, refresh-failed, queue-limited, or overflow candidates is
   `COMPLETED_PARTIAL` (or `COMPLETED_PARTIAL_WITH_ERRORS`) rather than `COMPLETED`.
 - **Retries:** timeouts/network errors, HTTP 429 and 5xx are retried at most `max_retries` times with
   exponential backoff (`retry_backoff_seconds × 2^attempt`). A numeric `Retry-After` on 429 raises the
@@ -517,9 +529,13 @@ closed-trades-only drawdown is kept alongside it under `closed_trades_only_max_d
   GeckoTerminal pools usually still fail closed to `HOLD_INSUFFICIENT_DATA` because `new_pools` lacks most
   critical security fields. That is intentional and is not evidence of profitability.
 - Coverage is explicit but still limited to the first page returned by the provider (max 20 pools, recent
-  48h window). Deferred pools remain in `pool_evaluation_queue` until later scans rotate through them; a
-  scan with pending/deferred or overflow pools reports `COMPLETED_PARTIAL`, and queued observations retain
-  their original source/observed timestamps (so delayed evaluation may fail closed as stale).
+  48h window). Pools beyond the evaluation cap or an oversized response remain in the bounded
+  `pool_evaluation_queue` and rotate through later scans; pending pools are refreshed from the documented
+  pool-by-address endpoint within the same 5 requests/minute budget, and rate-limited refreshes remain
+  queued with an explicit defer reason. A scan with pending/deferred, refresh-failure, queue-limit, or
+  overflow pools reports a partial status rather than clean completion. Refreshed observations append new
+  snapshot versions with their own availability timestamps so later observations cannot change an earlier
+  replay decision; queued/refreshed observations that are stale or unavailable fail closed to HOLD/REJECT.
 - Provider status in the dashboard/API shows last success, last error, latest observation, record counts,
   source freshness, and a `LIVE_PROVIDER_DATA` vs `SYNTHETIC_FIXTURE` label; it never turns synthetic
   fixtures into live evidence.

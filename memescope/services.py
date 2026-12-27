@@ -495,6 +495,7 @@ class AppServices:
             "planned_requests_per_scan": int(getattr(self.provider, "planned_requests", 1) or 1),
             "max_requests_per_minute": getattr(self.provider, "max_requests_per_minute", self.config.app.max_requests_per_minute),
             "max_tokens_per_scan": int(self.config.app.max_tokens_per_scan),
+            "max_queue_size": int(self.config.app.max_queue_size),
         }
         if self.config.data_mode == "geckoterminal":
             gecko = self.config.geckoterminal

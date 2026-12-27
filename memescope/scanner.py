@@ -124,19 +124,23 @@ class Scanner:
                 (self.LEASE_NAME, owner),
             )
 
+    def _request_limit(self) -> int:
+        if self.provider.synthetic:
+            return int(self.config.app.max_requests_per_minute)
+        provider_limit = getattr(self.provider, "max_requests_per_minute", None)
+        if provider_limit is None:
+            provider_limit = self.config.dexscreener.max_requests_per_minute
+        return min(int(self.config.app.max_requests_per_minute), int(provider_limit))
+
     def _reserve_requests(self, now: datetime) -> int:
         if self.provider.synthetic:
             reserve = 1
-            limit = int(self.config.app.max_requests_per_minute)
         else:
             planned = getattr(self.provider, "planned_requests", None)
             if planned is None:
                 planned = max(1, min(3, len(self.config.dexscreener.search_queries)))
             reserve = max(1, int(planned))
-            provider_limit = getattr(self.provider, "max_requests_per_minute", None)
-            if provider_limit is None:
-                provider_limit = self.config.dexscreener.max_requests_per_minute
-            limit = min(int(self.config.app.max_requests_per_minute), int(provider_limit))
+        limit = self._request_limit()
         window_start = now - timedelta(seconds=60)
         with self.db.transaction(immediate=True) as conn:
             conn.execute(
@@ -158,6 +162,38 @@ class Scanner:
                     (self.provider.name, to_iso(now)),
                 )
         return reserve
+
+    def _available_request_slots(self, now: datetime) -> int:
+        window_start = now - timedelta(seconds=60)
+        row = self.db.fetchone(
+            "SELECT COUNT(*) AS c FROM provider_requests WHERE provider = ? AND requested_at > ?",
+            (self.provider.name, to_iso(window_start)),
+        )
+        used = int(row["c"]) if row else 0
+        return max(0, self._request_limit() - used)
+
+    def _reserve_refresh_requests(self, now: datetime, requested: int) -> int:
+        if requested <= 0:
+            return 0
+        limit = self._request_limit()
+        window_start = now - timedelta(seconds=60)
+        with self.db.transaction(immediate=True) as conn:
+            conn.execute(
+                "DELETE FROM provider_requests WHERE requested_at < ?",
+                (to_iso(now - timedelta(minutes=10)),),
+            )
+            row = conn.execute(
+                "SELECT COUNT(*) AS c FROM provider_requests WHERE provider = ? AND requested_at > ?",
+                (self.provider.name, to_iso(window_start)),
+            ).fetchone()
+            used = int(row["c"]) if row else 0
+            granted = min(int(requested), max(0, limit - used))
+            for _ in range(granted):
+                conn.execute(
+                    "INSERT INTO provider_requests(provider, requested_at) VALUES (?, ?)",
+                    (self.provider.name, to_iso(now)),
+                )
+            return granted
 
     @staticmethod
     def _sanitize_errors(errors: list[str]) -> list[str]:
@@ -423,6 +459,7 @@ class Scanner:
             "excluded": 0,
             "returned_pool_ids": [],
             "evaluated_pool_ids": [],
+            "evaluated_decisions": [],
             "queued_pool_ids": [],
             "deferred_pool_ids": [],
             "excluded_pool_ids": [],
@@ -430,6 +467,12 @@ class Scanner:
             "excluded_pools": [],
             "page_overflow": 0,
             "queue_depth": 0,
+            "refresh_attempted": 0,
+            "refreshed_pool_ids": [],
+            "refresh_failed_pool_ids": [],
+            "refresh_failures": [],
+            "refresh_deferred_pool_ids": [],
+            "refresh_deferred": 0,
             "partial_reasons": [],
             "warnings": [],
             "complete": False,
@@ -440,7 +483,7 @@ class Scanner:
             """
             SELECT * FROM pool_evaluation_queue
             WHERE provider = ? AND synthetic = ? AND status = 'PENDING'
-            ORDER BY evaluation_count ASC, queued_at ASC, id ASC
+            ORDER BY queued_at ASC, id ASC
             """,
             (self.provider.name, 1 if self.provider.synthetic else 0),
         )
@@ -452,7 +495,7 @@ class Scanner:
         scan_id: int,
         now: datetime,
         first_seen_at: str,
-    ) -> None:
+    ) -> tuple[bool, str]:
         raw = snapshot.raw if isinstance(snapshot.raw, dict) else {}
         source_created = raw.get("source_created_at")
         source_created = source_created if isinstance(source_created, str) else None
@@ -460,12 +503,47 @@ class Scanner:
         synthetic_flag = 1 if snapshot.synthetic else 0
         existing = conn.execute(
             """
-            SELECT id, status, first_seen_at FROM pool_evaluation_queue
+            SELECT id, status, first_seen_at, token_address FROM pool_evaluation_queue
             WHERE provider = ? AND chain = ? AND pool_address = ?
             """,
             (self.provider.name, snapshot.chain, snapshot.pair_address),
         ).fetchone()
         if existing is None:
+            max_size = max(1, int(self.config.app.max_queue_size))
+            total_row = conn.execute(
+                """
+                SELECT COUNT(*) AS c FROM pool_evaluation_queue
+                WHERE provider = ? AND synthetic = ?
+                """,
+                (self.provider.name, synthetic_flag),
+            ).fetchone()
+            total = int(total_row["c"]) if total_row else 0
+            if total >= max_size:
+                excess = total - max_size + 1
+                victims = conn.execute(
+                    """
+                    SELECT id FROM pool_evaluation_queue
+                    WHERE provider = ? AND synthetic = ? AND status != 'PENDING'
+                    ORDER BY COALESCE(evaluated_at, queued_at, observed_at) ASC, id ASC
+                    LIMIT ?
+                    """,
+                    (self.provider.name, synthetic_flag, excess),
+                ).fetchall()
+                for victim in victims:
+                    conn.execute(
+                        "DELETE FROM pool_evaluation_queue WHERE id = ?",
+                        (int(victim["id"]),),
+                    )
+                total_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS c FROM pool_evaluation_queue
+                    WHERE provider = ? AND synthetic = ?
+                    """,
+                    (self.provider.name, synthetic_flag),
+                ).fetchone()
+                total = int(total_row["c"]) if total_row else 0
+            if total >= max_size:
+                return False, "QUEUE_LIMIT_EXCEEDED"
             conn.execute(
                 """
                 INSERT INTO pool_evaluation_queue(
@@ -482,11 +560,11 @@ class Scanner:
                     to_iso(now), scan_id, synthetic_flag,
                 ),
             )
-            return
+            return True, "QUEUED"
         if str(existing["status"]) == "PENDING":
-            # Canonical (provider, chain, pool) is already queued; keep the first queued
-            # observation and immutable first_seen_at instead of duplicating it.
-            return
+            if str(existing["token_address"]) != snapshot.token_address:
+                return True, "PENDING_TOKEN_MISMATCH"
+            return True, "PENDING_EXISTING"
         conn.execute(
             """
             UPDATE pool_evaluation_queue
@@ -501,30 +579,96 @@ class Scanner:
                 source_created, to_iso(now), scan_id, int(existing["id"]),
             ),
         )
+        return True, "REQUEUED"
 
-    def _select_queue_rows(self, max_items: int, open_pool_key: str | None) -> list[Any]:
-        rows = self._pending_queue_rows()
-        if not rows:
-            return []
-        min_count = min(int(row["evaluation_count"]) for row in rows)
-        selected: list[Any] = []
-        selected_ids: set[int] = set()
+    def _insert_snapshot_version(
+        self,
+        conn: Any,
+        scan_id: int,
+        snapshot: TokenSnapshot,
+    ) -> int:
+        existing = conn.execute(
+            """
+            SELECT id FROM snapshots
+            WHERE scan_id = ? AND chain = ? AND pair_address = ?
+            """,
+            (scan_id, snapshot.chain, snapshot.pair_address),
+        ).fetchone()
+        if existing is not None:
+            return int(existing["id"])
+        cursor = conn.execute(
+            """
+            INSERT INTO snapshots(
+                scan_id, chain, token_address, pair_address, symbol, name, source,
+                synthetic, observed_at, fetched_at, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                scan_id, snapshot.chain, snapshot.token_address, snapshot.pair_address,
+                snapshot.symbol, snapshot.name, snapshot.source, 1 if snapshot.synthetic else 0,
+                to_iso(snapshot.observed_at), to_iso(snapshot.fetched_at),
+                json_dumps(snapshot.serializable()),
+            ),
+        )
+        return int(cursor.lastrowid)
+
+    def _select_queue_rows(
+        self,
+        pending_rows: list[Any],
+        *,
+        max_items: int,
+        open_pool_key: str | None,
+        fresh_keys: set[str],
+        refresh_supported: bool,
+        refresh_slots: int,
+    ) -> tuple[list[Any], list[str], list[str]]:
+        if max_items <= 0 or not pending_rows:
+            return [], [], []
+        ordered_rows = list(pending_rows)
         if open_pool_key:
-            for row in rows:
-                if f"{row['chain']}:{row['pool_address']}" == open_pool_key:
-                    selected.append(row)
-                    selected_ids.add(int(row["id"]))
-                    break
-        for row in rows:
+            open_rows = [
+                row for row in pending_rows
+                if f"{row['chain']}:{row['pool_address']}" == open_pool_key
+            ]
+            if open_rows:
+                ordered_rows = open_rows + [
+                    row for row in pending_rows
+                    if f"{row['chain']}:{row['pool_address']}" != open_pool_key
+                ]
+        selected: list[Any] = []
+        refresh_needed: list[str] = []
+        refresh_deferred: list[str] = []
+        slots = max(0, int(refresh_slots))
+        for row in ordered_rows:
             if len(selected) >= max_items:
                 break
-            if int(row["id"]) in selected_ids:
+            key = f"{row['chain']}:{row['pool_address']}"
+            if key in fresh_keys:
+                selected.append(row)
                 continue
-            if int(row["evaluation_count"]) != min_count:
+            if refresh_supported:
+                if slots > 0:
+                    selected.append(row)
+                    refresh_needed.append(key)
+                    slots -= 1
+                else:
+                    refresh_deferred.append(key)
                 continue
             selected.append(row)
-            selected_ids.add(int(row["id"]))
-        return selected
+        return selected, refresh_needed, refresh_deferred
+
+    @staticmethod
+    def _refresh_failure_decision(
+        decision: RiskDecision, failure_reason: str
+    ) -> RiskDecision:
+        reasons = list(decision.reasons)
+        for extra in ("PENDING_REFRESH_FAILED", f"REFRESH_FAILURE:{failure_reason}"):
+            if extra not in reasons:
+                reasons.append(extra)
+        label = decision.label
+        if label == "PAPER_BUY_CANDIDATE":
+            label = "HOLD_INSUFFICIENT_DATA"
+        return decision.model_copy(update={"label": label, "reasons": reasons})
 
     async def run_scan(self, *, trigger: str = "manual", now: datetime | None = None) -> ScanOutcome:
         now = ensure_utc(now or datetime.now(timezone.utc))
@@ -704,6 +848,8 @@ class Scanner:
                     seen.add(snapshot.pair_key)
                     current_snapshots.append(snapshot)
 
+                current_versions: dict[str, tuple[int, TokenSnapshot]] = {}
+                current_failures: dict[str, str] = {}
                 for snapshot in current_snapshots:
                     try:
                         with self.db.transaction(immediate=True) as conn:
@@ -717,7 +863,18 @@ class Scanner:
                                 if discovery_row is not None
                                 else to_iso(now)
                             )
-                            self._queue_upsert(conn, snapshot, scan_id, now, first_seen_at)
+                            accepted, queue_reason = self._queue_upsert(
+                                conn, snapshot, scan_id, now, first_seen_at
+                            )
+                            if not accepted:
+                                coverage["excluded_pools"].append(
+                                    {"pool_id": snapshot.pair_key, "reason": queue_reason}
+                                )
+                                continue
+                            snapshot_id = self._insert_snapshot_version(conn, scan_id, snapshot)
+                        current_versions[snapshot.pair_key] = (snapshot_id, snapshot)
+                        if queue_reason == "PENDING_TOKEN_MISMATCH":
+                            current_failures[snapshot.pair_key] = "REFRESH_TOKEN_MISMATCH"
                     except Exception:
                         errors.append("QUEUE_OR_DISCOVERY_PERSIST_FAILED")
                         coverage["excluded_pools"].append(
@@ -730,77 +887,246 @@ class Scanner:
                     if opened_before is not None
                     else None
                 )
-                selected_rows = self._select_queue_rows(
-                    int(self.config.app.max_tokens_per_scan), open_pool_key
+                refresh_supported = callable(getattr(self.provider, "refresh_pools", None))
+                refresh_slots = self._available_request_slots(now) if refresh_supported else 0
+                selected_rows, refresh_requested_keys, refresh_deferred_keys = self._select_queue_rows(
+                    self._pending_queue_rows(),
+                    max_items=int(self.config.app.max_tokens_per_scan),
+                    open_pool_key=open_pool_key,
+                    fresh_keys=set(current_versions.keys()),
+                    refresh_supported=refresh_supported,
+                    refresh_slots=refresh_slots,
                 )
+                refreshed_versions: dict[str, tuple[int, TokenSnapshot]] = {}
+                refresh_failures: dict[str, str] = {}
+                if not refresh_supported:
+                    for row in selected_rows:
+                        key = f"{row['chain']}:{row['pool_address']}"
+                        if key not in current_versions:
+                            refresh_failures[key] = "REFRESH_UNSUPPORTED"
+                if refresh_requested_keys:
+                    granted = self._reserve_refresh_requests(now, len(refresh_requested_keys))
+                    if granted < len(refresh_requested_keys):
+                        dropped = refresh_requested_keys[granted:]
+                        refresh_requested_keys = refresh_requested_keys[:granted]
+                        dropped_set = set(dropped)
+                        refresh_deferred_keys.extend(dropped)
+                        selected_rows = [
+                            row for row in selected_rows
+                            if f"{row['chain']}:{row['pool_address']}" not in dropped_set
+                        ]
+                refresh_attempted_keys = list(refresh_requested_keys)
+                if refresh_requested_keys:
+                    refresh_rows_by_key = {
+                        f"{row['chain']}:{row['pool_address']}": row
+                        for row in selected_rows
+                    }
+                    refresh_addresses = [
+                        str(refresh_rows_by_key[key]["pool_address"])
+                        for key in refresh_requested_keys
+                    ]
+                    refresh_batch: ProviderBatch | None = None
+                    refresh_errors: list[str] = []
+                    refresh_fn = getattr(self.provider, "refresh_pools")
+                    try:
+                        refresh_batch = await asyncio.wait_for(
+                            refresh_fn(
+                                "solana",
+                                refresh_addresses,
+                                now,
+                                request_budget=len(refresh_requested_keys),
+                            ),
+                            timeout=max(
+                                15.0,
+                                float(provider_timeout) * (len(refresh_addresses) + 1) + 5.0,
+                            ),
+                        )
+                    except TimeoutError:
+                        errors.append("POOL_REFRESH_TIMEOUT")
+                        refresh_errors = ["POOL_REFRESH_TIMEOUT"]
+                    except ProviderError as exc:
+                        message = str(exc)
+                        errors.append(message)
+                        refresh_errors = [message]
+                    except Exception as exc:
+                        message = f"POOL_REFRESH_PROVIDER_ERROR_{type(exc).__name__}"
+                        errors.append(message)
+                        refresh_errors = [message]
+                    if refresh_batch is not None:
+                        refresh_raw_to_id, refresh_raw_stored, refresh_persist_errors = (
+                            self._persist_raw_responses(refresh_batch, scan_id, now)
+                        )
+                        raw_ref_to_id.update(refresh_raw_to_id)
+                        raw_stored += refresh_raw_stored
+                        meta["raw_responses_stored"] = raw_stored
+                        errors.extend(refresh_persist_errors)
+                        if refresh_batch.source and not meta.get("provider_source"):
+                            meta["provider_source"] = refresh_batch.source
+                        if refresh_batch.synthetic != self.provider.synthetic:
+                            errors.append("REFRESH_PROVIDER_SYNTHETIC_FLAG_MISMATCH")
+                        refresh_errors = self._sanitize_errors(list(refresh_batch.errors))
+                        errors.extend(refresh_errors)
+                        if refresh_batch.ohlcv_series:
+                            refresh_ohlcv, refresh_ohlcv_errors = self._persist_ohlcv(
+                                refresh_batch, scan_id, raw_ref_to_id, now
+                            )
+                            ohlcv_stored += refresh_ohlcv
+                            errors.extend(refresh_ohlcv_errors)
+                        for candidate in refresh_batch.snapshots:
+                            try:
+                                refreshed = TokenSnapshot.model_validate(candidate.model_dump())
+                            except Exception:
+                                errors.append("MALFORMED_REFRESH_SNAPSHOT_SKIPPED")
+                                continue
+                            key = refreshed.pair_key
+                            if key not in refresh_requested_keys:
+                                errors.append(f"REFRESH_SNAPSHOT_NOT_REQUESTED:{key}")
+                                continue
+                            row = refresh_rows_by_key[key]
+                            if refreshed.synthetic != self.provider.synthetic:
+                                refresh_failures[key] = "REFRESH_SNAPSHOT_SYNTHETIC_FLAG_MISMATCH"
+                                continue
+                            if refreshed.fetched_at > now + timedelta(seconds=60):
+                                refresh_failures[key] = "REFRESH_SNAPSHOT_TIMESTAMP_IN_FUTURE"
+                                continue
+                            if refreshed.token_address != str(row["token_address"]):
+                                refresh_failures[key] = "REFRESH_TOKEN_MISMATCH"
+                                continue
+                            try:
+                                with self.db.transaction(immediate=True) as conn:
+                                    self._record_pool_discovery(conn, refreshed, scan_id, now)
+                                    refreshed_snapshot_id = self._insert_snapshot_version(
+                                        conn, scan_id, refreshed
+                                    )
+                            except Exception:
+                                errors.append("REFRESH_SNAPSHOT_PERSIST_FAILED")
+                                refresh_failures[key] = "REFRESH_SNAPSHOT_PERSIST_FAILED"
+                                continue
+                            refreshed_versions[key] = (refreshed_snapshot_id, refreshed)
+                    for key in refresh_requested_keys:
+                        if key in refreshed_versions or key in refresh_failures:
+                            continue
+                        reason = "NO_VALID_REFRESH_OBSERVATION"
+                        if refresh_errors:
+                            address = key.split(":", 1)[-1]
+                            specific = next(
+                                (item for item in refresh_errors if address in item),
+                                refresh_errors[0],
+                            )
+                            reason = specific[:200]
+                        refresh_failures[key] = reason
+                all_refresh_failures = dict(refresh_failures)
+                for key, reason in current_failures.items():
+                    all_refresh_failures.setdefault(key, reason)
+                for key, reason in sorted(all_refresh_failures.items()):
+                    if not any(key in item for item in errors):
+                        errors.append(f"POOL_REFRESH_FAILED:{key}:{reason}"[:300])
+
                 evaluated_pool_ids: list[str] = []
+                evaluated_decisions: list[dict[str, Any]] = []
                 for row in selected_rows:
                     pool_key = f"{row['chain']}:{row['pool_address']}"
-                    try:
-                        snapshot = TokenSnapshot.model_validate(
-                            json_loads(row["snapshot_json"], {})
-                        )
-                    except Exception:
-                        errors.append("QUEUED_SNAPSHOT_INVALID_SKIPPED")
-                        coverage["excluded_pools"].append(
-                            {"pool_id": pool_key, "reason": "QUEUED_SNAPSHOT_INVALID_SKIPPED"}
-                        )
-                        with self.db.transaction(immediate=True) as conn:
-                            conn.execute(
-                                """
-                                UPDATE pool_evaluation_queue
-                                SET status = 'EXCLUDED', evaluated_scan_id = ?, evaluated_at = ?,
-                                    last_reason = 'QUEUED_SNAPSHOT_INVALID'
-                                WHERE id = ? AND status = 'PENDING'
-                                """,
-                                (scan_id, to_iso(now), int(row["id"])),
+                    failure_reason = all_refresh_failures.get(pool_key)
+                    snapshot: TokenSnapshot | None = None
+                    snapshot_id: int | None = None
+                    decision_mode = "STORED_FALLBACK"
+                    if pool_key in refreshed_versions:
+                        snapshot_id, snapshot = refreshed_versions[pool_key]
+                        decision_mode = "POOL_REFRESH"
+                    elif pool_key in current_versions:
+                        snapshot_id, snapshot = current_versions[pool_key]
+                        decision_mode = "CURRENT_DISCOVERY_FAILED" if failure_reason else "CURRENT_DISCOVERY"
+                    else:
+                        try:
+                            snapshot = TokenSnapshot.model_validate(
+                                json_loads(row["snapshot_json"], {})
                             )
-                        continue
-                    if snapshot.synthetic != self.provider.synthetic:
-                        errors.append("QUEUED_SNAPSHOT_SYNTHETIC_FLAG_MISMATCH_SKIPPED")
-                        coverage["excluded_pools"].append(
-                            {
-                                "pool_id": pool_key,
-                                "reason": "QUEUED_SNAPSHOT_SYNTHETIC_FLAG_MISMATCH_SKIPPED",
-                            }
-                        )
-                        with self.db.transaction(immediate=True) as conn:
-                            conn.execute(
-                                """
-                                UPDATE pool_evaluation_queue
-                                SET status = 'EXCLUDED', evaluated_scan_id = ?, evaluated_at = ?,
-                                    last_reason = 'QUEUED_SNAPSHOT_SYNTHETIC_FLAG_MISMATCH'
-                                WHERE id = ? AND status = 'PENDING'
-                                """,
-                                (scan_id, to_iso(now), int(row["id"])),
+                        except Exception:
+                            errors.append("QUEUED_SNAPSHOT_INVALID_SKIPPED")
+                            coverage["excluded_pools"].append(
+                                {"pool_id": pool_key, "reason": "QUEUED_SNAPSHOT_INVALID_SKIPPED"}
                             )
+                            with self.db.transaction(immediate=True) as conn:
+                                conn.execute(
+                                    """
+                                    UPDATE pool_evaluation_queue
+                                    SET status = 'EXCLUDED', evaluated_scan_id = ?, evaluated_at = ?,
+                                        last_reason = 'QUEUED_SNAPSHOT_INVALID'
+                                    WHERE id = ? AND status = 'PENDING'
+                                    """,
+                                    (scan_id, to_iso(now), int(row["id"])),
+                                )
+                            continue
+                        if snapshot.synthetic != self.provider.synthetic:
+                            errors.append("QUEUED_SNAPSHOT_SYNTHETIC_FLAG_MISMATCH_SKIPPED")
+                            coverage["excluded_pools"].append(
+                                {
+                                    "pool_id": pool_key,
+                                    "reason": "QUEUED_SNAPSHOT_SYNTHETIC_FLAG_MISMATCH_SKIPPED",
+                                }
+                            )
+                            with self.db.transaction(immediate=True) as conn:
+                                conn.execute(
+                                    """
+                                    UPDATE pool_evaluation_queue
+                                    SET status = 'EXCLUDED', evaluated_scan_id = ?, evaluated_at = ?,
+                                        last_reason = 'QUEUED_SNAPSHOT_SYNTHETIC_FLAG_MISMATCH'
+                                    WHERE id = ? AND status = 'PENDING'
+                                    """,
+                                    (scan_id, to_iso(now), int(row["id"])),
+                                )
+                            continue
+                        decision_mode = (
+                            "REFRESH_FAILED_FALLBACK" if failure_reason else "STORED_FALLBACK"
+                        )
+                        try:
+                            with self.db.transaction(immediate=True) as conn:
+                                snapshot_id = self._insert_snapshot_version(conn, scan_id, snapshot)
+                        except Exception:
+                            errors.append("QUEUED_SNAPSHOT_PERSIST_FAILED")
+                            coverage["excluded_pools"].append(
+                                {"pool_id": pool_key, "reason": "QUEUED_SNAPSHOT_PERSIST_FAILED"}
+                            )
+                            continue
+                    if snapshot is None or snapshot_id is None:
                         continue
+                    decision = self.risk.assess(snapshot, now, snapshot_id=snapshot_id)
+                    if failure_reason:
+                        decision = self._refresh_failure_decision(decision, failure_reason)
                     try:
                         with self.db.transaction(immediate=True) as conn:
-                            snapshot_cursor = conn.execute(
+                            assessment_cursor = conn.execute(
                                 """
-                                INSERT INTO snapshots(
-                                    scan_id, chain, token_address, pair_address, symbol, name, source,
-                                    synthetic, observed_at, fetched_at, payload_json
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                INSERT INTO assessments(
+                                    snapshot_id, scan_id, chain, token_address, pair_address, symbol,
+                                    assessed_at, score, label, synthetic, rule_version, data_age_seconds,
+                                    reasons_json, breakdown_json, missing_critical_json
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 """,
                                 (
-                                    scan_id, snapshot.chain, snapshot.token_address,
-                                    snapshot.pair_address, snapshot.symbol, snapshot.name,
-                                    snapshot.source, 1 if snapshot.synthetic else 0,
-                                    to_iso(snapshot.observed_at), to_iso(snapshot.fetched_at),
-                                    json_dumps(snapshot.serializable()),
+                                    snapshot_id, scan_id, snapshot.chain, snapshot.token_address,
+                                    snapshot.pair_address, snapshot.symbol, to_iso(decision.assessed_at),
+                                    decision.score, decision.label, 1 if decision.synthetic else 0,
+                                    decision.rules_version, decision.data_age_seconds,
+                                    json_dumps(decision.reasons),
+                                    json_dumps([item.serializable() for item in decision.breakdown]),
+                                    json_dumps(decision.missing_critical),
                                 ),
                             )
-                            snapshot_id = int(snapshot_cursor.lastrowid)
+                            assessment_id = int(assessment_cursor.lastrowid)
                             queue_cursor = conn.execute(
                                 """
                                 UPDATE pool_evaluation_queue
                                 SET status = 'EVALUATED', evaluated_scan_id = ?, evaluated_at = ?,
-                                    evaluation_count = evaluation_count + 1, last_reason = 'EVALUATED'
+                                    evaluation_count = evaluation_count + 1, last_reason = ?
                                 WHERE id = ? AND status = 'PENDING'
                                 """,
-                                (scan_id, to_iso(now), int(row["id"])),
+                                (
+                                    scan_id, to_iso(now),
+                                    "EVALUATED_REFRESH_FAILED_FALLBACK"
+                                    if failure_reason else "EVALUATED",
+                                    int(row["id"]),
+                                ),
                             )
                             if int(queue_cursor.rowcount or 0) != 1:
                                 raise RuntimeError("queue state changed")
@@ -810,58 +1136,78 @@ class Scanner:
                             {"pool_id": pool_key, "reason": "QUEUED_SNAPSHOT_PERSIST_FAILED"}
                         )
                         continue
-
-                    decision = self.risk.assess(snapshot, now, snapshot_id=snapshot_id)
-                    with self.db.transaction(immediate=True) as conn:
-                        assessment_cursor = conn.execute(
-                            """
-                            INSERT INTO assessments(
-                                snapshot_id, scan_id, chain, token_address, pair_address, symbol,
-                                assessed_at, score, label, synthetic, rule_version, data_age_seconds,
-                                reasons_json, breakdown_json, missing_critical_json
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                snapshot_id, scan_id, snapshot.chain, snapshot.token_address,
-                                snapshot.pair_address, snapshot.symbol, to_iso(decision.assessed_at),
-                                decision.score, decision.label, 1 if decision.synthetic else 0,
-                                decision.rules_version, decision.data_age_seconds,
-                                json_dumps(decision.reasons),
-                                json_dumps([item.serializable() for item in decision.breakdown]),
-                                json_dumps(decision.missing_critical),
-                            ),
-                        )
-                        assessment_id = int(assessment_cursor.lastrowid)
                     counts[decision.label] += 1
                     stored_snapshots[snapshot.pair_key] = (snapshot_id, snapshot)
                     decisions_by_pair[snapshot.pair_key] = decision
                     assessment_ids[snapshot_id] = assessment_id
                     evaluated_pool_ids.append(snapshot.pair_key)
+                    evaluated_decisions.append(
+                        {
+                            "pool_id": snapshot.pair_key,
+                            "snapshot_id": snapshot_id,
+                            "assessment_id": assessment_id,
+                            "observed_at": to_iso(snapshot.observed_at),
+                            "fetched_at": to_iso(snapshot.fetched_at),
+                            "decision_mode": decision_mode,
+                            "label": decision.label,
+                            "refresh_failure": failure_reason,
+                        }
+                    )
 
                 if batch.ohlcv_series:
                     ohlcv_stored, ohlcv_errors = self._persist_ohlcv(batch, scan_id, raw_ref_to_id, now)
                     errors.extend(ohlcv_errors)
                 meta["ohlcv_candles_stored"] = ohlcv_stored
 
+                refresh_deferred_set = set(refresh_deferred_keys)
                 pending_rows = self._pending_queue_rows()
-                deferred_pools = [
-                    {
-                        "pool_id": f"{pending['chain']}:{pending['pool_address']}",
-                        "reason": "EVALUATION_CAP_DEFERRED",
-                        "first_seen_at": pending["first_seen_at"],
-                        "queued_at": pending["queued_at"],
-                        "evaluation_count": int(pending["evaluation_count"]),
-                    }
-                    for pending in pending_rows
+                pending_reason_by_id: dict[int, str] = {}
+                deferred_pools: list[dict[str, Any]] = []
+                for pending in pending_rows:
+                    pending_key = f"{pending['chain']}:{pending['pool_address']}"
+                    reason = (
+                        "REFRESH_RATE_BUDGET_DEFERRED"
+                        if pending_key in refresh_deferred_set
+                        else "EVALUATION_CAP_DEFERRED"
+                    )
+                    pending_reason_by_id[int(pending["id"])] = reason
+                    deferred_pools.append(
+                        {
+                            "pool_id": pending_key,
+                            "reason": reason,
+                            "first_seen_at": pending["first_seen_at"],
+                            "queued_at": pending["queued_at"],
+                            "evaluation_count": int(pending["evaluation_count"]),
+                        }
+                    )
+                if pending_reason_by_id:
+                    with self.db.transaction(immediate=True) as conn:
+                        for pending_id, reason in pending_reason_by_id.items():
+                            conn.execute(
+                                """
+                                UPDATE pool_evaluation_queue
+                                SET last_reason = ?
+                                WHERE id = ? AND status = 'PENDING'
+                                """,
+                                (reason, pending_id),
+                            )
+                refresh_deferred_pending = [
+                    item["pool_id"] for item in deferred_pools
+                    if item["reason"] == "REFRESH_RATE_BUDGET_DEFERRED"
                 ]
                 current_pool_ids = {snapshot.pair_key for snapshot in current_snapshots}
                 evaluated_from_current = sum(
                     1 for pool_id in evaluated_pool_ids if pool_id in current_pool_ids
                 )
+                refresh_failure_rows = [
+                    {"pool_id": key, "reason": reason}
+                    for key, reason in sorted(all_refresh_failures.items())
+                ]
                 coverage.update(
                     {
                         "evaluated": len(evaluated_pool_ids),
                         "evaluated_pool_ids": evaluated_pool_ids,
+                        "evaluated_decisions": evaluated_decisions,
                         "evaluated_from_current_returned": evaluated_from_current,
                         "evaluated_from_queue_backlog": len(evaluated_pool_ids) - evaluated_from_current,
                         "queued": len(pending_rows),
@@ -874,25 +1220,49 @@ class Scanner:
                             item["pool_id"] for item in coverage["excluded_pools"]
                         ],
                         "queue_depth": len(pending_rows),
+                        "refresh_attempted": len(refresh_attempted_keys),
+                        "refreshed_pool_ids": sorted(refreshed_versions.keys()),
+                        "refresh_failed_pool_ids": sorted(all_refresh_failures.keys()),
+                        "refresh_failures": refresh_failure_rows,
+                        "refresh_deferred_pool_ids": refresh_deferred_pending,
+                        "refresh_deferred": len(refresh_deferred_pending),
                     }
                 )
                 partial_reasons: list[str] = []
                 if pending_rows:
                     partial_reasons.append("CANDIDATES_DEFERRED_TO_QUEUE")
+                if refresh_deferred_pending:
+                    partial_reasons.append("REFRESH_RATE_BUDGET_DEFERRED")
                 if overflow_count > 0:
-                    partial_reasons.append("PROVIDER_PAGE_OVERFLOW_EXCLUDED")
+                    partial_reasons.append("PROVIDER_PAGE_OVERFLOW_QUEUED")
                 elif truncation_warning:
                     partial_reasons.append("PROVIDER_PAGE_TRUNCATION_WARNING")
+                if refresh_failure_rows:
+                    partial_reasons.append("PENDING_REFRESH_FAILURES")
+                queue_limit_excluded = any(
+                    item.get("reason") == "QUEUE_LIMIT_EXCEEDED"
+                    for item in coverage["excluded_pools"]
+                )
+                if queue_limit_excluded:
+                    partial_reasons.append("QUEUE_LIMIT_EXCEEDED")
                 coverage["partial_reasons"] = partial_reasons
                 partial = bool(
                     pending_rows
                     or overflow_count > 0
                     or truncation_warning
+                    or refresh_failure_rows
+                    or queue_limit_excluded
                     or (coverage["excluded"] > 0 and not errors)
                 )
                 if not batch.snapshots and not errors:
                     errors.append("NO_PAIRS_RETURNED")
-                    partial = bool(pending_rows or overflow_count > 0 or truncation_warning)
+                    partial = bool(
+                        pending_rows
+                        or overflow_count > 0
+                        or truncation_warning
+                        or refresh_failure_rows
+                        or queue_limit_excluded
+                    )
                 if partial and errors:
                     status = "COMPLETED_PARTIAL_WITH_ERRORS"
                 elif partial:

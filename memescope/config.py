@@ -92,6 +92,7 @@ class AppConfig(BaseModel):
     utc_timestamps: Literal[True] = True
     ui_locale: str = "fa-IR"
     max_tokens_per_scan: int = Field(default=20, ge=1, le=50)
+    max_queue_size: int = Field(default=200, ge=1, le=5000)
     scan_interval_seconds: int = Field(default=60, ge=5, le=86400)
     max_requests_per_minute: int = Field(default=30, ge=1, le=300)
     stale_after_seconds: int = Field(default=120, ge=5, le=3600)
@@ -415,6 +416,8 @@ def load_config(path: str | Path | None = None, environ: dict[str, str] | None =
         app_raw["allow_remote_bind"] = _parse_bool(env["MEMESCOPE_ALLOW_REMOTE_BIND"])
     if "MEMESCOPE_ENV" in env:
         app_raw["environment"] = env["MEMESCOPE_ENV"].strip().lower()
+    if "MEMESCOPE_MAX_QUEUE_SIZE" in env:
+        app_raw["max_queue_size"] = int(env["MEMESCOPE_MAX_QUEUE_SIZE"])
     data["app"] = app_raw
 
     if "MEMESCOPE_DATA_MODE" in env:
