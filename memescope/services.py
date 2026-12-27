@@ -9,11 +9,13 @@ from typing import Any
 from memescope.backtest import BacktestEngine
 from memescope.config import Config
 from memescope.db import Database, json_dumps, json_loads
+from memescope.evaluation import build_evaluation_report
 from memescope.metrics import compute_metrics
 from memescope.models import TokenSnapshot, parse_iso, to_iso, utcnow
 from memescope.paper import PaperEngine
 from memescope.providers.base import MarketDataProvider
 from memescope.providers.demo_history import build_demo_history
+from memescope.replay import build_provider_replay_bars
 from memescope.risk import RiskEngine
 from memescope.scanner import RateLimitExceeded, ScanOutcome, Scanner
 
@@ -51,7 +53,7 @@ class AppServices:
                 pass
 
     async def _scan_loop(self) -> None:
-        interval = max(5, int(self.config.app.scan_interval_seconds))
+        interval = max(5, int(self.config.effective_scan_interval_seconds()))
         first_run = True
         while True:
             await asyncio.sleep(1.0 if first_run else interval)
@@ -255,6 +257,8 @@ class AppServices:
             "provider": {
                 "name": self.provider.name,
                 "synthetic": bool(self.provider.synthetic),
+                "discovery_scope": self.provider_discovery_scope(),
+                "limits": self.provider_limits(),
             },
             "paper": {
                 "starting_balance_usd": float(
@@ -272,7 +276,13 @@ class AppServices:
             "provider_freshness": self.provider_freshness(),
             "recent_errors": recent_errors[:8],
             "reconciliation": self.paper.reconcile(),
-            "scan_interval_seconds": self.config.app.scan_interval_seconds,
+            "scan_interval_seconds": self.config.effective_scan_interval_seconds(),
+            "stop_loss_check_interval_seconds": self.config.effective_scan_interval_seconds(),
+            "stop_loss_check_note": (
+                "Stop-loss is checked only at scan/decision times, not continuously. "
+                "Price gaps, thin liquidity, failed/blocked sells, or missed scans can move the simulated "
+                "exit beyond the threshold before the next check."
+            ),
             "stale_after_seconds": self.config.app.stale_after_seconds,
             "limits": {
                 "max_open_positions": self.config.paper.max_open_positions,
@@ -308,7 +318,13 @@ class AppServices:
             if self.provider.synthetic
             else min(
                 int(self.config.app.max_requests_per_minute),
-                int(self.config.dexscreener.max_requests_per_minute),
+                int(
+                    getattr(
+                        self.provider,
+                        "max_requests_per_minute",
+                        self.config.dexscreener.max_requests_per_minute,
+                    )
+                ),
             )
         )
         return {
@@ -319,8 +335,43 @@ class AppServices:
             "is_stale": latest is None or age_seconds is None or age_seconds > self.config.app.stale_after_seconds,
             "stale_after_seconds": self.config.app.stale_after_seconds,
             "max_requests_per_minute": max_requests,
-            "scan_interval_seconds": self.config.app.scan_interval_seconds,
+            "scan_interval_seconds": self.config.effective_scan_interval_seconds(),
+            "discovery_scope": self.provider_discovery_scope(),
         }
+
+    def provider_discovery_scope(self) -> str:
+        if self.provider.synthetic:
+            return "synthetic_fixtures_not_market_data"
+        if getattr(self.provider, "name", "") == "geckoterminal_keyless":
+            return "first_page_latest_solana_pools_not_complete_coverage"
+        if getattr(self.provider, "name", "") == "dexscreener_readonly":
+            return "query_based_search_results_not_global_new_pool_feed"
+        return "configured_provider_limited_coverage"
+
+    def provider_limits(self) -> dict[str, Any]:
+        limits: dict[str, Any] = {
+            "provider": self.provider.name,
+            "synthetic": bool(self.provider.synthetic),
+            "planned_requests_per_scan": int(getattr(self.provider, "planned_requests", 1) or 1),
+            "max_requests_per_minute": getattr(self.provider, "max_requests_per_minute", self.config.app.max_requests_per_minute),
+        }
+        if self.config.data_mode == "geckoterminal":
+            gecko = self.config.geckoterminal
+            limits.update(
+                {
+                    "page": gecko.page,
+                    "max_pools_per_page": gecko.max_pools_per_page,
+                    "new_pools_window_hours": 48,
+                    "ohlcv_pools_per_scan": gecko.ohlcv_pools_per_scan,
+                    "ohlcv_timeframe": gecko.ohlcv_timeframe,
+                    "ohlcv_aggregate": gecko.ohlcv_aggregate,
+                    "ohlcv_limit": gecko.ohlcv_limit,
+                    "refresh_seconds": gecko.refresh_seconds,
+                    "planned_requests_include_retries": gecko.planned_requests_per_fetch,
+                    "max_retries": gecko.max_retries,
+                }
+            )
+        return limits
 
     def token_table(self, limit: int = 200) -> list[dict[str, Any]]:
         safe_limit = max(1, min(int(limit), 500))
@@ -374,8 +425,7 @@ class AppServices:
         )
         return result.serializable()
 
-    def run_backtest(self) -> dict[str, Any]:
-        report = self.backtester.run(build_demo_history(bars=120))
+    def _persist_backtest_report(self, report: dict[str, Any]) -> None:
         with self.db.transaction(immediate=True) as conn:
             conn.execute(
                 """
@@ -395,6 +445,236 @@ class AppServices:
                     report["note"],
                 ),
             )
+
+    def run_backtest(self) -> dict[str, Any]:
+        report = self.backtester.run(build_demo_history(bars=120))
+        self._persist_backtest_report(report)
+        return report
+
+    def run_provider_replay(self, now=None) -> dict[str, Any]:
+        """Point-in-time paper replay over locally stored provider snapshots + OHLCV.
+
+        Archived OHLCV bars are used only at bucket-close times at/before ``now`` and
+        only after the local OHLCV response was stored. Discovery fields must come
+        from a local snapshot observed at/before the bar time; OHLCV never creates a
+        discovery record. Entries/exits use next-bar opens / intrabar levels as
+        modeled assumptions, not guaranteed executable prices.
+        """
+
+        replay_as_of = utcnow() if now is None else now
+        snapshot_rows = self.db.fetchall(
+            "SELECT payload_json FROM snapshots WHERE synthetic = 0 ORDER BY observed_at ASC, id ASC LIMIT 5000"
+        )
+        discoveries: list[TokenSnapshot] = []
+        parse_errors: list[str] = []
+        for row in snapshot_rows:
+            try:
+                discoveries.append(TokenSnapshot.model_validate(json_loads(row["payload_json"], {})))
+            except Exception:
+                parse_errors.append("STORED_SNAPSHOT_INVALID_SKIPPED")
+        candle_rows = self.db.fetchall(
+            """
+            SELECT c.*, r.sha256 AS raw_hash, r.endpoint AS raw_endpoint
+            FROM ohlcv_candles c
+            LEFT JOIN provider_raw_responses r ON r.id = c.raw_response_id
+            WHERE c.synthetic = 0
+            ORDER BY c.candle_at ASC, c.id ASC LIMIT 20000
+            """
+        )
+        candles: list[dict[str, Any]] = []
+        for row in candle_rows:
+            item = dict(row)
+            item["raw_hash"] = item.get("raw_hash")
+            item["endpoint"] = item.get("raw_endpoint")
+            candles.append(item)
+        bars, replay_errors = build_provider_replay_bars(
+            chain="solana",
+            discoveries=discoveries,
+            candles=candles,
+            replay_as_of=replay_as_of,
+        )
+        errors = parse_errors + replay_errors
+        if not bars:
+            detail = "; ".join(errors[:5]) if errors else "no stored provider snapshots and OHLCV"
+            raise ValueError(f"No provider replay bars available: {detail}")
+        report = self.backtester.run(bars, allow_provider_history=True)
+        report["coverage"]["replay_error_count"] = len(errors)
+        report["coverage"]["replay_errors"] = errors[:100]
+        report["coverage"]["replay_as_of"] = to_iso(replay_as_of)
+        self._persist_backtest_report(report)
+        return report
+
+    def _latest_fresh_mark(self, now):
+        position_view = self.paper.open_position_view(now, latest_price=None)
+        if not position_view:
+            return None, None
+        mark = self._latest_mark(position_view["position"], now)
+        if mark:
+            position_view = self.paper.open_position_view(
+                now,
+                latest_price=mark["price"],
+                latest_liquidity=mark["liquidity"],
+                quote_observed_at=mark["observed_at"],
+            )
+        return position_view, mark
+
+    def _data_sources(self) -> list[dict[str, Any]]:
+        sources: dict[tuple[str, bool], dict[str, Any]] = {}
+
+        def bucket(source: str, synthetic: bool) -> dict[str, Any]:
+            key = (source, bool(synthetic))
+            if key not in sources:
+                sources[key] = {
+                    "source": source,
+                    "synthetic": bool(synthetic),
+                    "snapshot_count": 0,
+                    "raw_response_count": 0,
+                    "ohlcv_candle_count": 0,
+                }
+            return sources[key]
+
+        for row in self.db.fetchall("SELECT source, synthetic, COUNT(*) AS c FROM snapshots GROUP BY source, synthetic"):
+            bucket(str(row["source"]), bool(row["synthetic"]))["snapshot_count"] = int(row["c"])
+        for row in self.db.fetchall("SELECT provider, synthetic, COUNT(*) AS c FROM provider_raw_responses GROUP BY provider, synthetic"):
+            bucket(str(row["provider"]), bool(row["synthetic"]))["raw_response_count"] = int(row["c"])
+        for row in self.db.fetchall("SELECT provider, synthetic, COUNT(*) AS c FROM ohlcv_candles GROUP BY provider, synthetic"):
+            bucket(str(row["provider"]), bool(row["synthetic"]))["ohlcv_candle_count"] = int(row["c"])
+        return [sources[key] for key in sorted(sources, key=lambda item: (item[0], item[1]))]
+
+    def _evaluation_candidates(self) -> list[dict[str, Any]]:
+        rows = self.db.fetchall(
+            """
+            SELECT d.chain, d.pool_address, d.token_address, d.quote_token_address, d.symbol, d.name,
+                   d.first_provider, d.last_provider, d.first_seen_at, d.last_seen_at,
+                   d.source_created_at, d.synthetic,
+                   a.id AS assessment_id, a.assessed_at, a.score, a.label, a.reasons_json,
+                   a.missing_critical_json, a.data_age_seconds,
+                   (SELECT COUNT(*) FROM assessments a2
+                     WHERE a2.chain = d.chain AND a2.pair_address = d.pool_address) AS assessment_count,
+                   EXISTS(SELECT 1 FROM trades t
+                     WHERE t.chain = d.chain AND t.pair_address = d.pool_address) AS traded
+            FROM pool_discovery d
+            LEFT JOIN assessments a ON a.id = (
+                SELECT MAX(a3.id) FROM assessments a3
+                WHERE a3.chain = d.chain AND a3.pair_address = d.pool_address
+            )
+            ORDER BY d.first_seen_at ASC, d.pool_address ASC
+            """
+        )
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            reasons = json_loads(item.pop("reasons_json", None), [])
+            missing = json_loads(item.pop("missing_critical_json", None), [])
+            label = item.get("label") or "NOT_ASSESSED"
+            items.append(
+                {
+                    **item,
+                    "label": label,
+                    "reasons": reasons or [],
+                    "missing_critical": missing or [],
+                    "synthetic": bool(item.get("synthetic")),
+                    "traded": bool(item.get("traded")),
+                    "assessment_count": int(item.get("assessment_count") or 0),
+                }
+            )
+        return items
+
+    def _visible_scan_errors(self) -> list[str]:
+        rows = self.db.fetchall(
+            "SELECT id, error FROM scans WHERE error IS NOT NULL AND error != '' ORDER BY id DESC LIMIT 20"
+        )
+        errors: list[str] = []
+        for row in rows:
+            for chunk in str(row["error"]).split(" | "):
+                if chunk:
+                    errors.append(f"scan #{row['id']}: {chunk}")
+        return errors
+
+    def run_evaluation(self, now=None) -> dict[str, Any]:
+        """Build and persist a cautious forward-paper evaluation report."""
+
+        generated_at = utcnow() if now is None else now
+        portfolio = self.paper.get_portfolio()
+        starting_balance = float(
+            portfolio["starting_balance_usd"] if portfolio else self.config.paper.starting_balance_usd
+        )
+        closed_trades = [dict(row) for row in self.db.fetchall(
+            "SELECT * FROM trades WHERE status = 'CLOSED' ORDER BY id ASC LIMIT 5000"
+        )]
+        opened = self.paper.get_open_position()
+        open_trade = dict(opened["trade"]) if opened and opened.get("trade") else None
+        open_view, _ = self._latest_fresh_mark(generated_at)
+        marks = self._equity_curve()
+        if marks:
+            equity_curve: list[float] = [starting_balance] + marks
+            current = self.paper.mark_equity(generated_at, open_view)
+            if current.get("available"):
+                equity_curve.append(float(current["equity_usd"]))
+        else:
+            equity_curve = [starting_balance]
+            running = [starting_balance]
+            for trade in closed_trades:
+                running[0] += float(trade.get("realized_pnl_usd") or 0.0)
+                equity_curve.append(round(running[0], 8))
+            if open_trade is not None:
+                current = self.paper.mark_equity(generated_at, open_view)
+                if current.get("available"):
+                    equity_curve.append(float(current["equity_usd"]))
+        discoveries = [dict(row) for row in self.db.fetchall("SELECT * FROM pool_discovery ORDER BY first_seen_at ASC")]
+        candle_rows = self.db.fetchall(
+            """
+            SELECT c.*, r.sha256 AS raw_hash, r.endpoint AS raw_endpoint
+            FROM ohlcv_candles c
+            LEFT JOIN provider_raw_responses r ON r.id = c.raw_response_id
+            ORDER BY c.candle_at ASC, c.id ASC LIMIT 50000
+            """
+        )
+        candles: list[dict[str, Any]] = []
+        for row in candle_rows:
+            item = dict(row)
+            item["raw_hash"] = item.get("raw_hash")
+            item["endpoint"] = item.get("raw_endpoint")
+            candles.append(item)
+        candidates = self._evaluation_candidates()
+        sources = self._data_sources()
+        report = build_evaluation_report(
+            config=self.config,
+            generated_at=generated_at,
+            closed_trades=closed_trades,
+            open_trade=open_trade,
+            open_position_view=open_view,
+            equity_curve=equity_curve,
+            discoveries=discoveries,
+            candles=candles,
+            candidates=candidates,
+            sources=sources,
+            scan_errors=self._visible_scan_errors(),
+        )
+        data_source = "+".join(sorted({src["source"] for src in sources})) or "none"
+        with self.db.transaction(immediate=True) as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO evaluation_runs(
+                    run_at, data_source, synthetic, mixed_sources, rules_hash, report_json
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    report["generated_at"], data_source,
+                    1 if report["synthetic"] else 0,
+                    1 if report["mixed_sources"] else 0,
+                    report["rules"]["hash"], json_dumps(report),
+                ),
+            )
+            report["evaluation_id"] = int(cursor.lastrowid)
+        return report
+
+    def last_evaluation(self) -> dict[str, Any] | None:
+        row = self.db.fetchone("SELECT * FROM evaluation_runs ORDER BY id DESC LIMIT 1")
+        if not row:
+            return None
+        report = json_loads(row["report_json"], {})
+        report["evaluation_id"] = int(row["id"])
         return report
 
     def last_backtest(self) -> dict[str, Any] | None:
@@ -421,6 +701,7 @@ class AppServices:
             "tokens": self.token_table(limit=500),
             "journal": self.journal(limit=1000),
             "backtest": self.last_backtest(),
+            "evaluation": self.last_evaluation(),
             "limitations": [
                 "Paper trading only. No code path can submit a real blockchain transaction.",
                 "Demo mode uses SYNTHETIC fixtures, not live market data.",

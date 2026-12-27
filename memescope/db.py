@@ -226,6 +226,88 @@ MIGRATIONS: list[tuple[int, str]] = [
         CREATE INDEX IF NOT EXISTS idx_equity_marks_time ON equity_marks(marked_at, id);
         """,
     ),
+    (
+        3,
+        """
+        CREATE TABLE IF NOT EXISTS provider_raw_responses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scan_id INTEGER REFERENCES scans(id) ON DELETE SET NULL,
+            provider TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            params_json TEXT NOT NULL DEFAULT '{}',
+            query TEXT NOT NULL DEFAULT '',
+            source_url TEXT NOT NULL DEFAULT '',
+            fetched_at TEXT NOT NULL,
+            status_code INTEGER,
+            sha256 TEXT NOT NULL,
+            body_text TEXT NOT NULL,
+            content_type TEXT NOT NULL DEFAULT '',
+            synthetic INTEGER NOT NULL DEFAULT 0,
+            error TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_raw_responses_scan ON provider_raw_responses(scan_id);
+        CREATE INDEX IF NOT EXISTS idx_raw_responses_time ON provider_raw_responses(fetched_at, id);
+
+        CREATE TABLE IF NOT EXISTS pool_discovery (
+            chain TEXT NOT NULL,
+            pool_address TEXT NOT NULL,
+            token_address TEXT NOT NULL,
+            quote_token_address TEXT,
+            symbol TEXT NOT NULL,
+            name TEXT NOT NULL,
+            first_provider TEXT NOT NULL,
+            last_provider TEXT NOT NULL,
+            first_seen_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            first_scan_id INTEGER,
+            last_scan_id INTEGER,
+            source_created_at TEXT,
+            synthetic INTEGER NOT NULL DEFAULT 0,
+            provenance_json TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (chain, pool_address)
+        );
+        CREATE INDEX IF NOT EXISTS idx_pool_discovery_first_seen ON pool_discovery(first_seen_at);
+
+        CREATE TABLE IF NOT EXISTS ohlcv_candles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scan_id INTEGER REFERENCES scans(id) ON DELETE SET NULL,
+            raw_response_id INTEGER REFERENCES provider_raw_responses(id) ON DELETE SET NULL,
+            provider TEXT NOT NULL,
+            chain TEXT NOT NULL,
+            pool_address TEXT NOT NULL,
+            token_address TEXT NOT NULL,
+            timeframe TEXT NOT NULL,
+            aggregate INTEGER NOT NULL,
+            candle_at TEXT NOT NULL,
+            interval_seconds INTEGER NOT NULL,
+            open REAL NOT NULL,
+            high REAL NOT NULL,
+            low REAL NOT NULL,
+            close REAL NOT NULL,
+            volume REAL NOT NULL,
+            currency TEXT NOT NULL,
+            token_side TEXT NOT NULL,
+            observed_at TEXT NOT NULL,
+            synthetic INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(raw_response_id, candle_at)
+        );
+        CREATE INDEX IF NOT EXISTS idx_ohlcv_pool_time
+            ON ohlcv_candles(chain, pool_address, timeframe, aggregate, candle_at);
+        CREATE INDEX IF NOT EXISTS idx_ohlcv_observed ON ohlcv_candles(observed_at, id);
+
+        CREATE TABLE IF NOT EXISTS evaluation_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_at TEXT NOT NULL,
+            data_source TEXT NOT NULL,
+            synthetic INTEGER NOT NULL DEFAULT 0,
+            mixed_sources INTEGER NOT NULL DEFAULT 0,
+            rules_hash TEXT NOT NULL,
+            report_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_evaluation_runs_time ON evaluation_runs(run_at DESC, id DESC);
+        """,
+    ),
 ]
 
 

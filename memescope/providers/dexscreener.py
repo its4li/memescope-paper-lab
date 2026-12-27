@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import math
+import uuid
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
 
@@ -55,6 +58,7 @@ class DexScreenerReadOnlyProvider:
         self.timeout_seconds = timeout_seconds
         self.search_queries = search_queries
         self.chains = set(chains)
+        self.planned_requests = max(1, min(3, len(search_queries)))
 
     async def fetch(self, chain: str, limit: int, now: datetime) -> ProviderBatch:
         now = ensure_utc(now)
@@ -62,7 +66,8 @@ class DexScreenerReadOnlyProvider:
         errors: list[str] = []
         requests_used = 0
         seen: set[str] = set()
-        queries = self.search_queries[:3]
+        raw_responses: list[dict[str, Any]] = []
+        queries = self.search_queries[: self.planned_requests]
         headers = {"Accept": "application/json", "User-Agent": "MemeScopePaperLab/0.1 (read-only)"}
 
         async with httpx.AsyncClient(timeout=self.timeout_seconds, headers=headers, follow_redirects=False) as client:
@@ -70,20 +75,49 @@ class DexScreenerReadOnlyProvider:
                 if len(snapshots) >= limit:
                     break
                 requests_used += 1
+                endpoint = "/latest/dex/search"
+                params = {"q": query}
+                source_url = f"{self.base_url}{endpoint}"
                 try:
-                    response = await client.get(f"{self.base_url}/latest/dex/search", params={"q": query})
+                    response = await client.get(source_url, params=params)
+                    body_text = response.text
+                    raw_hash = hashlib.sha256(body_text.encode("utf-8")).hexdigest()
+                    raw_ref = f"dex-{uuid.uuid4().hex[:16]}"
+                    raw_record = {
+                        "raw_ref": raw_ref,
+                        "kind": "search",
+                        "endpoint": endpoint,
+                        "params": params,
+                        "query": urlencode(params),
+                        "source_url": source_url,
+                        "fetched_at": to_iso(now),
+                        "status_code": response.status_code,
+                        "sha256": raw_hash,
+                        "body_text": body_text,
+                        "content_type": response.headers.get("content-type", ""),
+                        "synthetic": False,
+                        "error": None,
+                    }
                     if response.status_code == 429:
+                        raw_record["error"] = "HTTP_429"
+                        raw_responses.append(raw_record)
                         errors.append("DexScreener rate limit reached (HTTP 429); no values fabricated")
                         break
                     if response.status_code != 200:
+                        raw_record["error"] = f"HTTP_{response.status_code}"
+                        raw_responses.append(raw_record)
                         errors.append(f"DexScreener returned HTTP {response.status_code} for query {query!r}")
                         continue
-                    payload = response.json()
+                    try:
+                        payload = response.json()
+                    except ValueError:
+                        raw_record["error"] = "MALFORMED_JSON"
+                        raw_responses.append(raw_record)
+                        errors.append(f"DexScreener returned malformed JSON for query {query!r}")
+                        continue
+                    raw_responses.append(raw_record)
                 except (httpx.TimeoutException, httpx.NetworkError) as exc:
                     errors.append(f"DexScreener timeout/network error: {type(exc).__name__}")
-                    continue
-                except ValueError:
-                    errors.append(f"DexScreener returned malformed JSON for query {query!r}")
                     continue
 
                 pairs = payload.get("pairs") if isinstance(payload, dict) else None
@@ -96,7 +130,10 @@ class DexScreenerReadOnlyProvider:
                     if not isinstance(pair, dict) or pair.get("chainId") != chain or chain not in self.chains:
                         continue
                     try:
-                        snapshot = self._map_pair(pair, chain, now)
+                        snapshot = self._map_pair(
+                            pair, chain, now,
+                            endpoint=endpoint, query=urlencode(params), raw_hash=raw_hash, raw_ref=raw_ref,
+                        )
                     except (ValueError, TypeError) as exc:
                         errors.append(f"Skipped malformed DexScreener pair: {type(exc).__name__}")
                         continue
@@ -115,9 +152,21 @@ class DexScreenerReadOnlyProvider:
             source=self.name,
             synthetic=False,
             requests_used=requests_used,
+            raw_responses=raw_responses,
+            ohlcv_series=[],
         )
 
-    def _map_pair(self, pair: dict[str, Any], chain: str, now: datetime) -> TokenSnapshot:
+    def _map_pair(
+        self,
+        pair: dict[str, Any],
+        chain: str,
+        now: datetime,
+        *,
+        endpoint: str = "/latest/dex/search",
+        query: str = "",
+        raw_hash: str | None = None,
+        raw_ref: str | None = None,
+    ) -> TokenSnapshot:
         base = pair.get("baseToken")
         if not isinstance(base, dict):
             raise ValueError("Missing base token")
@@ -132,7 +181,7 @@ class DexScreenerReadOnlyProvider:
 
         fields: dict[str, FieldValue] = {}
 
-        def put(field_name: str, value: Any) -> None:
+        def put(field_name: str, value: Any, *, source_timestamp: datetime | None = None) -> None:
             if value is None:
                 return
             fields[field_name] = FieldValue(
@@ -141,7 +190,14 @@ class DexScreenerReadOnlyProvider:
                 source=self.name,
                 synthetic=False,
                 verified=True,
-                note=f"Public read-only field from {DOCS_URL}",
+                note=f"Query-based search result from {DOCS_URL}; not a global new-pool feed",
+                chain=chain,
+                token_address=token_address,
+                pair_address=pair_address,
+                endpoint=endpoint,
+                query=query,
+                raw_hash=raw_hash,
+                source_timestamp=source_timestamp,
             )
 
         price = _number(pair.get("priceUsd"))
@@ -166,11 +222,16 @@ class DexScreenerReadOnlyProvider:
         if created_ms is not None and created_ms > 0:
             created_at = datetime.fromtimestamp(created_ms / 1000, tz=now.tzinfo)
             if created_at <= now:
-                put("pair_created_at", to_iso(created_at))
+                put("pair_created_at", to_iso(created_at), source_timestamp=created_at)
 
         raw = {
             "provider": self.name,
             "documentation": DOCS_URL,
+            "endpoint": endpoint,
+            "query": query,
+            "raw_hash": raw_hash,
+            "raw_ref": raw_ref,
+            "discovery_scope": "query_based_search_results_not_global_new_pool_feed",
             "chainId": chain,
             "dexId": pair.get("dexId"),
             "pairAddress": pair_address,

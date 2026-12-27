@@ -161,6 +161,112 @@ def test_provider_outage_fails_scan_and_blocks_open_exit(config):
     assert paper.reconcile()["ok"] is True
 
 
+def test_geckoterminal_scan_persists_raw_first_seen_ohlcv_and_immutable_times(config):
+    import httpx
+
+    from memescope.config import GeckoTerminalConfig
+    from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
+    from tests.test_geckoterminal import (
+        base_ts, candle, gecko_config, make_pool, new_pools_payload, ohlcv_payload,
+    )
+
+    pool = make_pool("A", liquidity=50000.0, created_at=FIXED_NOW - timedelta(hours=1))
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        if request.url.path.endswith("/new_pools"):
+            return httpx.Response(200, json=new_pools_payload(pool))
+        return httpx.Response(
+            200,
+            json=ohlcv_payload([
+                candle(base_ts(-900), 1.0, 1.1, 0.9, 1.05, 100.0),
+                candle(base_ts(-600), 1.05, 1.2, 1.0, 1.15, 120.0),
+            ]),
+        )
+
+    provider = GeckoTerminalReadOnlyProvider(gecko_config(), transport=httpx.MockTransport(handler))
+    db, paper, scanner = build_scanner(config, provider=provider)
+    first = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    assert first.status == "COMPLETED", first.errors
+    assert first.tokens_seen == 1
+    assert first.held == 1
+    assert calls["count"] == 2
+    assert db.fetchone("SELECT COUNT(*) AS c FROM snapshots WHERE synthetic = 0")["c"] == 1
+    assert db.fetchone("SELECT COUNT(*) AS c FROM assessments WHERE label = 'HOLD_INSUFFICIENT_DATA'")["c"] == 1
+    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_raw_responses")["c"] == 2
+    assert db.fetchone("SELECT COUNT(*) AS c FROM ohlcv_candles")["c"] == 2
+    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] == 4  # conservative reserve incl. retries
+
+    raw_rows = db.fetchall("SELECT * FROM provider_raw_responses ORDER BY id")
+    assert [row["kind"] for row in raw_rows] == ["new_pools", "ohlcv"]
+    import hashlib
+    for row in raw_rows:
+        assert hashlib.sha256(row["body_text"].encode("utf-8")).hexdigest() == row["sha256"]
+        assert row["fetched_at"] == FIXED_NOW.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        assert row["synthetic"] == 0
+    discovery = db.fetchone("SELECT * FROM pool_discovery")
+    assert discovery["first_seen_at"] == FIXED_NOW.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    assert discovery["last_seen_at"] == discovery["first_seen_at"]
+    assert discovery["first_provider"] == "geckoterminal_keyless"
+    assert discovery["synthetic"] == 0
+    first_snapshot = db.fetchone("SELECT payload_json, observed_at FROM snapshots ORDER BY id LIMIT 1")
+    assert first_snapshot["observed_at"] == FIXED_NOW.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    # Second scan later: first_seen_at and stored observation times must not be rewritten.
+    second_time = FIXED_NOW + timedelta(seconds=180)
+    second = asyncio.run(scanner.run_scan(now=second_time))
+    assert second.status == "COMPLETED", second.errors
+    assert calls["count"] == 4
+    assert db.fetchone("SELECT COUNT(*) AS c FROM snapshots")["c"] == 2
+    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_discovery")["c"] == 1
+    updated = db.fetchone("SELECT * FROM pool_discovery")
+    assert updated["first_seen_at"] == discovery["first_seen_at"]
+    assert updated["last_seen_at"] == second_time.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    assert updated["first_scan_id"] == discovery["first_scan_id"]
+    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_raw_responses")["c"] == 4
+    assert db.fetchone("SELECT COUNT(*) AS c FROM ohlcv_candles")["c"] == 4
+    old_snapshot = db.fetchone("SELECT payload_json, observed_at FROM snapshots ORDER BY id LIMIT 1")
+    assert old_snapshot["observed_at"] == first_snapshot["observed_at"]
+    assert old_snapshot["payload_json"] == first_snapshot["payload_json"]
+    assert db.fetchone("SELECT COUNT(*) AS c FROM trades")["c"] == 0  # missing critical fields => HOLD, no trade
+    assert paper.reconcile()["ok"] is True
+
+
+def test_geckoterminal_planned_request_budget_is_enforced_by_scanner_rate_limit(config):
+    import httpx
+
+    from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
+    from tests.test_geckoterminal import base_ts, candle, gecko_config, make_pool, new_pools_payload, ohlcv_payload
+
+    pool = make_pool("A", liquidity=50000.0, created_at=FIXED_NOW - timedelta(hours=1))
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        if request.url.path.endswith("/new_pools"):
+            return httpx.Response(200, json=new_pools_payload(pool))
+        return httpx.Response(200, json=ohlcv_payload([candle(base_ts(-900), 1.0, 1.1, 0.9, 1.05, 100.0)]))
+
+    provider = GeckoTerminalReadOnlyProvider(gecko_config(), transport=httpx.MockTransport(handler))
+    db, paper, scanner = build_scanner(config, provider=provider)
+    assert asyncio.run(scanner.run_scan(now=FIXED_NOW)).status == "COMPLETED"
+    calls_after_first = calls["count"]
+
+    # 4 requests reserved in the last minute; another 4-request scan cannot fit under 5/minute.
+    limited = asyncio.run(scanner.run_scan(now=FIXED_NOW + timedelta(seconds=30)))
+    assert limited.status == "FAILED"
+    assert any("rate limit" in error.lower() for error in limited.errors)
+    assert calls["count"] == calls_after_first  # rate-limited before any provider call
+    assert db.fetchone("SELECT COUNT(*) AS c FROM scans WHERE status = 'FAILED'")["c"] == 1
+
+    # After the one-minute window clears, a new scan is allowed again.
+    later = asyncio.run(scanner.run_scan(now=FIXED_NOW + timedelta(seconds=61)))
+    assert later.status == "COMPLETED", later.errors
+    assert calls["count"] == calls_after_first + 2
+    assert paper.reconcile()["ok"] is True
+
+
 def test_provider_cannot_inject_unlabelled_synthetic_flag(config, snapshots):
     provider = DuplicateProvider(snapshots)
     db, paper, scanner = build_scanner(config, provider=provider)

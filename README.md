@@ -1,12 +1,17 @@
 # MemeScope Paper Lab
 
-Local-first, **paper-trading-only** lab for scanning Solana memecoin pairs through a read-only provider and
-evaluating a deterministic, rule-based strategy. It never places, signs, or broadcasts a real trade or blockchain
-transaction, and it does not connect to a wallet, exchange account, swap router, custody provider, or
-private key.
+Local-first, **paper-trading-only** lab for scanning Solana memecoin pairs through read-only providers
+(including a keyless GeckoTerminal adapter) and evaluating a deterministic, rule-based strategy. It never
+places, signs, or broadcasts a real trade or blockchain transaction, and it does not connect to a wallet,
+exchange account, swap router, custody provider, or private key.
 
-> **Discovery scope.** The optional live adapter performs query-based pair search over the results the
-> provider returns; it is not a global feed of every newly created Solana pair.
+> **Discovery scope.** GeckoTerminal `new_pools` is a limited discovery feed: first page only, up to 20
+> pools per page, pools created in the provider's recent 48-hour window. It is not complete Solana coverage.
+> The optional DexScreener adapter is query-based pair search over returned results, not a global feed.
+
+> **Discovery vs OHLCV.** A historical OHLCV candle does **not** prove the app discovered a pool at that
+> past time. `first_seen_at` is recorded only from local discovery observations. OHLCV closes are market
+> marks, never guaranteed executable prices.
 
 > **SYNTHETIC DEMO DATA.** The default mode uses deterministic fixtures, not live market data. No result
 > from this tool is a forecast, a safety guarantee, or evidence that a strategy is profitable.
@@ -26,6 +31,11 @@ private key.
    synthetic bars. No future candles or future metadata can decide an earlier trade.
 5. **Dashboard, journal, exports** — Persian RTL UI, auditable rejected/held tokens, trade journal, ledger
    view, JSON/CSV export. All timestamps are stored in UTC and rendered in local time.
+6. **Evidence evaluation** — forward-paper report with sample count, exposure time, net PnL after modeled
+   costs, average win/loss, expectancy, profit factor, marked-to-market max drawdown, chronological
+   train/validation/test segments (no tuning on test), all discovered/rejected candidates, a close-mark
+   buy-and-hold baseline, and a cautious viability status (`not_enough_evidence_to_assess_profitability`
+   unless sample thresholds are met).
 
 ## Explicit non-goals
 
@@ -40,7 +50,7 @@ private key.
 
 - Python 3.12+
 - No network access is needed for tests or for the default demo mode.
-- No credentials are needed.
+- No credentials or API keys are needed. The GeckoTerminal adapter is keyless and sends no auth headers.
 
 ## Setup
 
@@ -49,9 +59,11 @@ cd MemeScope\ Paper\ Lab
 python3.12 -m venv .venv
 source .venv/bin/activate           # Windows: .venv\Scripts\activate
 python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+python -m pip install -e '.[dev]'   # editable install + test tools
 cp .env.example .env                # optional
 ```
+
+The equivalent runtime-only install is `python -m pip install -r requirements.txt`.
 
 ## Run
 
@@ -82,7 +94,11 @@ python -m pytest -q
 The suite runs fully offline and without credentials. It covers scoring, missing/unknown data, thresholds,
 fees, slippage, partial fills, stop-loss behavior, blocked sells, risk limits, duplicate scanners, lease
 recovery, provider outage handling, backtest timestamp ordering, ledger reconciliation, API exports, and
-static proof that no transaction-submitting code path exists.
+static proof that no transaction-submitting code path exists. It also covers the GeckoTerminal adapter with
+mocked HTTP transports (rate budget, 429/Retry-After, bounded 5xx retries, 4xx, malformed JSON, incomplete
+pools, duplicate pools, page/limit caps, malformed/future OHLCV candles), raw-response provenance and
+`first_seen_at` immutability, migrations 1→3 and rollback, point-in-time provider replay, baseline/cost
+math, chronological segments, marked-to-market drawdown, exposure, and evidence-viability thresholds.
 
 ## Architecture
 
@@ -134,8 +150,10 @@ All thresholds and weights live in [`config/demo.yaml`](config/demo.yaml) and ar
 
 SQLite is initialized automatically with versioned migrations in `memescope/db.py` (`schema_migrations`).
 Tables: `scans`, `snapshots`, `assessments`, `portfolios`, `positions`, `trades`, `orders`, `ledger`,
-`scan_leases`, `provider_requests`, and `backtest_runs`. `positions` has a partial unique index enforcing one
-`OPEN` position. Foreign keys are enabled, WAL mode is used for file databases, and `busy_timeout` is set.
+`scan_leases`, `provider_requests`, `backtest_runs`, `equity_marks` (migration 2), and
+`provider_raw_responses`, `pool_discovery`, `ohlcv_candles`, `evaluation_runs` (migration 3).
+`positions` has a partial unique index enforcing one `OPEN` position. Foreign keys are enabled, WAL mode
+is used for file databases, and `busy_timeout` is set.
 The database path defaults to `data/memescope.db` (git-ignored); delete that file to reset local paper state.
 
 ## Data sources and provider limitations
@@ -179,6 +197,109 @@ dexscreener:
 ```
 
 or via environment: `MEMESCOPE_DATA_MODE=dexscreener MEMESCOPE_DEXSCREENER_ENABLED=true`.
+
+### Primary keyless provider: GeckoTerminal public API (`data_mode: geckoterminal`)
+
+Official documentation was checked before implementation:
+
+- Keyless Public API: `https://docs.coingecko.com/docs/keyless-public-api` — base URL
+  `https://api.geckoterminal.com/api/v2`, no key or auth header, attribution required, shared IP-based
+  rate pool of **about 5 calls/minute** (dynamic, varies by server load), exponential backoff on HTTP 429.
+- New Pools by Network: `https://docs.coingecko.com/demo/reference/latest-pools-network` — `GET
+  /networks/solana/new_pools`, returns pools created in the past 48 hours, **up to 20 pools per page**.
+  Pagination beyond 10 pages requires a paid plan; this MVP requests **page 1 only**.
+- Pool OHLCV: `https://docs.coingecko.com/demo/reference/pool-ohlcv-contract-address` — `GET
+  /networks/solana/pools/{pool_address}/ohlcv/{timeframe}`. Documented params used: `aggregate=5`,
+  `limit` (max 1000), `currency=usd`, `token=base`, optional `include_empty_intervals`. Candles are
+  `[timestamp, open, high, low, close, volume]`; timestamps are bucket starts in Unix seconds; empty
+  intervals are skipped unless requested; each call covers at most a 6-month range; a `before_timestamp`
+  candle may include trades after that timestamp.
+- API Terms: `https://www.coingecko.com/en/api_terms` (version 5 Sept 2025). Keyless guidelines require
+  attribution; the UI footer shows `Powered by CoinGecko` and links to the terms. The terms discourage
+  caching/storing data and require refreshing caches at least daily; this local MVP stores raw responses
+  and normalized observations for audit/replay and keeps storage local. Review the terms before extended use.
+
+Implemented adapter behavior (no API key, no sign-up, read-only GET only):
+
+- **Conservative request budget:** default `max_requests_per_minute: 5`, `max_retries: 1`,
+  `ohlcv_pools_per_scan: 1`. The upper-bound requests per scan (1 new_pools + 1 OHLCV × 2 attempts = 4)
+  are reserved in SQLite before fetching and must fit within the 5/minute cap. Config validation rejects a
+  plan that exceeds the cap.
+- **Refresh/pacing:** `refresh_seconds: 120` is the minimum background scan interval in GeckoTerminal mode
+  (`effective_scan_interval_seconds = max(app.scan_interval_seconds, refresh_seconds)`). Manual scans are
+  still subject to the persistent per-minute request budget. The OHLCV set is selected deterministically
+  from the highest observed-liquidity pools on page 1; only `ohlcv_pools_per_scan` pools get OHLCV calls.
+- **Retries:** timeouts/network errors, HTTP 429 and 5xx are retried at most `max_retries` times with
+  exponential backoff (`retry_backoff_seconds × 2^attempt`). A numeric `Retry-After` on 429 raises the
+  delay, capped at 10 seconds. 4xx (other than 429) and malformed JSON are not retried. Failures are
+  recorded in the batch errors and raw-response audit table; missing values are never filled in.
+- **Discovery fields mapped:** `price_usd` (base_token_price_usd), `liquidity_usd` (reserve_in_usd),
+  `volume_24h_usd`, `buys_24h`, `sells_24h`, `pair_created_at` (pool_created_at). Base/quote token
+  identities come from the documented `include=base_token,quote_token` data. Everything else is missing.
+- **Fail-closed consequence:** GeckoTerminal `new_pools` does not provide mint/freeze authority evidence,
+  verifiable LP lock/burn, top-10 holder concentration, unique-wallet counts, wash-trade repeat ratios,
+  or estimated $1k price impact. Those critical fields stay absent, so the deterministic risk engine marks
+  real GeckoTerminal pools `HOLD_INSUFFICIENT_DATA` and opens no forward paper trade. That is intentional:
+  no critical value is guessed. The adapter/evaluation pipeline is ready for a future verified enrichment
+  source; today a real-data forward run normally reports `not_enough_evidence_to_assess_profitability`
+  with `DISCOVERED_POOLS_HELD_ON_MISSING_OR_UNVERIFIED_CRITICAL_DATA`.
+- **Attribution:** optional live mode displays `Powered by CoinGecko` in the UI footer; README and raw
+  provenance link `https://docs.coingecko.com/docs/keyless-public-api`.
+
+Enable explicitly (no key):
+
+```yaml
+data_mode: "geckoterminal"
+geckoterminal:
+  enabled: true
+```
+
+or via environment: `MEMESCOPE_DATA_MODE=geckoterminal MEMESCOPE_GECKOTERMINAL_ENABLED=true`.
+All limits and env names are in `config/demo.yaml` and `.env.example`.
+
+## Provenance, storage, and point-in-time rules
+
+- **Per-field provenance:** every mapped field stores provider, chain, base token address, pool address,
+  local `observed_at` (UTC), `verified`, `synthetic`, endpoint, query string, raw-response SHA-256, and
+  `source_timestamp` where the provider supplies one (only `pair_created_at` from `new_pools`). No field
+  timestamp is rewritten by fetching or later decisions.
+- **Raw responses:** `provider_raw_responses` stores every HTTP response body used (and error/retry
+  responses) with scan id, endpoint, query, `fetched_at`, status, SHA-256, content type, and synthetic flag.
+- **Discovery record:** `pool_discovery` is keyed by canonical `(chain, pool_address)`. `first_seen_at` is
+  the first **local scan time** and is never overwritten; later scans update only `last_seen_at`,
+  `last_provider`, `last_scan_id`, and provenance. The first-seen identity fields stay immutable.
+- **OHLCV:** `ohlcv_candles` stores normalized candles keyed to their raw response, with bucket-start
+  `candle_at`, interval, OHLCV, local `observed_at` (fetch time), provider, pool/token, and synthetic flag.
+  OHLCV never inserts a `pool_discovery` row and never sets `first_seen_at`.
+- **Migrations:** migration 3 (`provider_raw_responses`, `pool_discovery`, `ohlcv_candles`,
+  `evaluation_runs`) is additive only; prior tables and rows are untouched. Rollback = restore the pre-v3
+  database backup, or drop the four new tables and remove migration marker 3 (tested); no prior row is
+  rewritten. Migrations run automatically and idempotently on startup.
+- **Point-in-time replay:** `build_provider_replay_bars` requires a locally stored discovery snapshot with
+  `observed_at <= bar time` (same chain, pool, token, provider and synthetic label); discovery field
+  timestamps are preserved and only an OHLCV close mark is overlaid at bucket completion. A candle is used
+  only at `candle_at + interval` (complete bucket), never before, and only if its response was stored by the
+  replay cutoff. OHLCV alone produces no bars and no discovery. Provider replay fills at next-bar opens or
+  intrabar stop/take-profit levels as modeled assumptions; it does not claim executable prices. Mixed
+  synthetic and provider bars are rejected unless from one declared source label.
+
+### Backtest, replay, and evaluation limits
+
+- Forward paper data in `evaluation_runs` is the primary evidence report. No threshold tuning is performed;
+  scoring/paper config is frozen and hashed (`rules.hash`), and chronological segments (60% train, 20%
+  validation, 20% test by time) are reported without refitting on the test segment.
+- Viability thresholds: at least 30 closed paper trades and at least 10 closed trades with positive net PnL
+  in the final test segment, plus comparison to the close-mark baseline when available. Otherwise status is
+  `not_enough_evidence_to_assess_profitability` or a cautious "encouraging sample … not proof". Even a
+  positive status is explicitly `is_proof_of_profitability: false`.
+- The baseline is equal-weight buy-and-hold over locally discovered pools with valid complete OHLCV
+  candles after `first_seen_at`; returns use close marks and a simplified round-trip reduction of
+  `2 × taker_fee_bps + 2 × slippage_bps`. It ignores pool depth/path and is not executable.
+- **Stop-loss check interval:** forward stop-loss is evaluated only when scans/decisions run (effective
+  interval shown in UI/API). Price gaps, thin liquidity, blocked sells, or missed scans can breach the
+  threshold before the next check. The 14% stop-loss is an unvalidated demo value, not a guarantee.
+- `SYNTHETIC` labels are preserved in storage, exports, and reports; synthetic and provider sources are
+  listed separately and mixing is flagged.
 
 No other chain is wired in for this MVP; chain-specific code is isolated behind provider interfaces.
 
@@ -287,15 +408,29 @@ closed-trades-only drawdown is kept alongside it under `closed_trades_only_max_d
 | GET | `/api/journal` | Orders, trades, ledger, reconciliation |
 | POST | `/api/paper/close` | Close the open paper position (requires confirmation phrase) |
 | GET/POST | `/api/backtest` | Read latest / run synthetic backtest |
+| GET | `/api/evaluations/latest` | Latest persisted forward-paper evaluation report |
+| POST | `/api/evaluations/run` | Build and persist a cautious forward-paper evaluation report |
+| POST | `/api/replay/run` | Point-in-time paper replay over stored non-synthetic provider snapshots + OHLCV |
 | GET | `/api/reconciliation` | Ledger reconciliation report |
 | GET | `/api/export.json`, `/api/export.csv`, `/api/tokens.csv`, `/api/ledger.csv` | JSON report and CSV exports |
 
 ## Known limitations
 
 - Synthetic fixtures are not market data; no performance claim can be derived from them.
-- The optional live read-only adapter intentionally cannot satisfy most critical security fields and will
-  usually produce `HOLD_INSUFFICIENT_DATA`.
-- No real historical archive provider is implemented, so "backtest" means synthetic-history simulation.
-- Provider discovery is query-based pair search over returned results; it does not enumerate all new pairs.
+- GeckoTerminal keyless endpoints share a dynamic IP-based pool of about 5 calls/minute, are not
+  recommended for production/scheduled polling by the provider, and return only the first page of latest
+  Solana pools (max 20, recent 48-hour window). This is limited discovery, not complete coverage.
+- GeckoTerminal `new_pools` lacks most critical security fields, so real GeckoTerminal pools normally
+  resolve to `HOLD_INSUFFICIENT_DATA`; forward paper trades may be zero. This is fail-closed behavior, not
+  an invented pass.
+- OHLCV candles are market marks with bucket-start timestamps; empty intervals may be skipped and fills
+  from them are modeled assumptions, not guaranteed executable prices. Basic historical access is up to
+  six months per the provider docs; pagination beyond 10 pages needs a paid plan.
+- Provider-data replay can only use pools with locally stored discovery snapshots; it does not reconstruct
+  discovery from OHLCV. Replay fill assumptions (next bar open / stop levels) can differ from real fills.
+- Forward equity marks are recorded only when scans/dashboard requests have fresh quotes; stale/absent
+  marks leave equity unavailable instead of guessing. Drawdown uses recorded marks.
 - No notifications/Telegram integration (kept out of scope; the scanner boundary is ready for
   notification-only adapters later).
+- The app has no authentication layer; non-loopback binding is refused, not exposed.
+- No LLM, wallet, private key, exchange credential, or live execution path exists.

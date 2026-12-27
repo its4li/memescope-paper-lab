@@ -31,6 +31,14 @@ BACKTEST_ASSUMPTIONS = [
 ]
 
 
+BACKTEST_PROVIDER_ASSUMPTIONS = [
+    "Provider-data replay uses only discovery snapshots observed at or before each bar time and complete OHLCV candles observed at or before that time.",
+    "OHLCV candles are market marks, not guaranteed executable prices: entries/exits are modeled at the next bar's open or an intrabar stop/take-profit level with configured fees and slippage.",
+    "OHLCV history does not prove the app discovered a pool in the past; first_seen_at comes only from locally stored discovery observations.",
+    "OHLCV calls may skip intervals without swaps, so coverage can be incomplete and gaps are visible as missing bars.",
+]
+
+
 class BacktestEngine:
     """Isolated historical simulator. It never touches the forward portfolio tables."""
 
@@ -43,12 +51,20 @@ class BacktestEngine:
         self.risk = RiskEngine(self.config)
         self.stale_after = self.config.app.stale_after_seconds
 
-    def run(self, bars: list[HistoricalBar]) -> dict[str, Any]:
+    def run(self, bars: list[HistoricalBar], *, allow_provider_history: bool = False) -> dict[str, Any]:
         if not bars:
             raise ValueError("Backtest requires at least one timestamped bar")
-        for bar in bars:
-            if not bar.synthetic:
-                raise ValueError("Backtest only supports clearly labelled synthetic history in this MVP")
+        if not allow_provider_history:
+            for bar in bars:
+                if not bar.synthetic:
+                    raise ValueError("Backtest only supports clearly labelled synthetic history in this MVP")
+        labels = {bar.synthetic for bar in bars}
+        if len(labels) > 1:
+            raise ValueError("Mixed synthetic and provider history is not allowed without a single source label")
+        sources = {bar.source for bar in bars}
+        if len(sources) > 1:
+            raise ValueError("Mixed history sources are not allowed")
+        synthetic_history = all(bar.synthetic for bar in bars)
 
         counts: dict[str, int] = defaultdict(int)
         seen_keys: set[tuple[datetime, str]] = set()
@@ -263,27 +279,39 @@ class BacktestEngine:
             closed_trades,
             starting_balance_usd=self.config.paper.starting_balance_usd,
             equity_curve=equity_curve,
-            label="SYNTHETIC_HISTORICAL_BACKTEST",
+            label="SYNTHETIC_HISTORICAL_BACKTEST" if synthetic_history else "PROVIDER_HISTORICAL_REPLAY",
         )
+        data_source = ordered[0].source
+        assumptions = list(BACKTEST_ASSUMPTIONS)
+        if not synthetic_history:
+            assumptions = [item for item in assumptions if "synthetic" not in item.lower()] + BACKTEST_PROVIDER_ASSUMPTIONS
         coverage = {
             "bar_count": len(ordered),
             "token_count": len(counts),
             "first_bar_at": to_iso(min(timestamps)),
             "last_bar_at": to_iso(max(timestamps)),
-            "source": "synthetic_history",
-            "synthetic": True,
-            "survivorship_limit": "Only deterministic fixture tokens are included; no inference about omitted tokens.",
+            "source": data_source,
+            "synthetic": synthetic_history,
+            "survivorship_limit": (
+                "Only deterministic fixture tokens are included; no inference about omitted tokens."
+                if synthetic_history else
+                "Only locally discovered pools with stored discovery snapshots and OHLCV are replayed; "
+                "this is not complete Solana coverage and omitted pools are not inferred."
+            ),
             "data_coverage_limit": (
                 "Synthetic bars only. No archived historical provider is implemented, so this is a rule simulation, "
                 "not a reproduction of market history."
+                if synthetic_history else
+                "Provider-data replay only. OHLCV candles can skip empty intervals and do not guarantee executable "
+                "prices; discovery snapshots exist only from the first local observation."
             ),
         }
         return {
             "started_at": to_iso(opening_time),
             "finished_at": to_iso(max(timestamps)),
-            "mode": "SYNTHETIC_HISTORICAL_BACKTEST",
-            "data_source": "synthetic_history",
-            "synthetic": True,
+            "mode": "SYNTHETIC_HISTORICAL_BACKTEST" if synthetic_history else "PROVIDER_HISTORICAL_REPLAY",
+            "data_source": data_source,
+            "synthetic": synthetic_history,
             "reconciled": bool(reconciliation["ok"]),
             "reconciliation": reconciliation,
             "metrics": metrics,
@@ -292,9 +320,12 @@ class BacktestEngine:
             "ledger": journal["ledger"],
             "decisions": decision_log,
             "coverage": coverage,
-            "assumptions": BACKTEST_ASSUMPTIONS,
+            "assumptions": assumptions,
             "note": (
                 "SYNTHETIC BACKTEST ONLY. Not genuine history, not a forecast, and not evidence of real profitability."
+                if synthetic_history else
+                "PROVIDER-DATA PAPER REPLAY ONLY. OHLCV marks and modeled fills are assumptions, not guaranteed "
+                "execution; results are not a forecast or proof of profitability."
             ),
             "params": {
                 "starting_balance_usd": self.config.paper.starting_balance_usd,
@@ -316,6 +347,8 @@ class BacktestEngine:
 
         timestamp = ensure_utc(bar.timestamp)
         snapshot = bar.snapshot
+        if snapshot.synthetic != bar.synthetic:
+            raise ValueError("Bar and snapshot synthetic labels do not match")
         if (
             snapshot.chain != bar.chain
             or snapshot.token_address != bar.token_address

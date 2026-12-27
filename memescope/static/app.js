@@ -433,11 +433,94 @@ async function closePosition() {
   }
 }
 
+async function loadEvaluation() {
+  const data = await api("/api/evaluations/latest");
+  renderEvaluation(data.report);
+}
+
+function renderEvaluation(report) {
+  const container = el("evaluation-container");
+  if (!report) {
+    container.innerHTML = '<p class="muted">هنوز ارزیابی اجرا نشده است. با دکمهٔ «اجرای ارزیابی» گزارش ساخته می‌شود.</p>';
+    return;
+  }
+  const m = report.metrics || {};
+  const sample = report.sample || {};
+  const viability = report.viability || {};
+  const baseline = report.baseline || {};
+  const segments = (report.segments && report.segments.segments) || [];
+  const candidates = report.candidates || [];
+  const sources = (report.data_sources || []).map((src) =>
+    `${esc(src.source)} (${src.synthetic ? "SYNTHETIC" : "provider"}; snapshots=${fmt(src.snapshot_count, 0)}، raw=${fmt(src.raw_response_count, 0)}، کندل=${fmt(src.ohlcv_candle_count, 0)})`
+  ).join(" | ");
+  const baselineHtml = baseline.available
+    ? `<p>خط پایهٔ خرید و نگهداری با میانگین برابر (نشانه‌های پایانی کندل، غیرقابل‌اجرا): ${fmt(baseline.equal_weight_net_return_pct, 4)}٪ خالص، ${fmt(baseline.equal_weight_gross_return_pct, 4)}٪ ناخالص، ${fmt(baseline.pool_count, 0)} استخر؛ ${esc(baseline.execution_quality || "")}</p>`
+    : `<p class="muted">خط پایه در دسترس نیست: ${esc(baseline.reason || "UNKNOWN")}</p>`;
+  const segmentRows = segments.map((seg) => `
+    <tr>
+      <td>${esc(seg.name)}</td>
+      <td class="num">${fmt(seg.closed_trade_count, 0)}</td>
+      <td class="num">${percentOrUnknown(seg.win_rate)}</td>
+      <td class="num">${fmt(seg.net_pnl_after_assumed_costs_usd, 4)}</td>
+      <td class="num">${seg.expectancy_per_closed_trade_usd === null || seg.expectancy_per_closed_trade_usd === undefined ? "UNKNOWN" : fmt(seg.expectancy_per_closed_trade_usd, 4)}</td>
+      <td class="small muted">${esc(seg.sample_warning || seg.note || "")}</td>
+    </tr>`).join("");
+  const candidateRows = candidates.map((item) => `
+    <tr>
+      <td>${esc(item.symbol)}</td>
+      <td><span class="label-${esc(item.label)}">${esc(TOKEN_LIMITS[item.label] || item.label)}</span></td>
+      <td class="num">${item.score === null || item.score === undefined ? "—" : fmt(item.score, 1)}</td>
+      <td class="num">${fmtTime(item.first_seen_at)}</td>
+      <td>${item.traded ? "بله" : "خیر"}</td>
+      <td class="small muted">${esc((item.reasons || []).slice(0, 4).join(", "))}</td>
+    </tr>`).join("");
+  container.innerHTML = `
+    <div class="banner">این گزارش فقط شواهد معاملات کاغذی است و اثبات سوددهی یا پیش‌بینی بازده نیست. ${esc(report.synthetic_warning || (report.mixed_sources ? "منابع سینتیک و واقعی مخلوط‌اند؛ برچسب هر منبع را ببینید." : ""))}</div>
+    <table>
+      <tr><th>وضعیت شواهد</th><td>${esc(viability.status || "UNKNOWN")} <div class="small muted">${esc((viability.reasons || []).join(", "))}</div></td></tr>
+      <tr><th>نمونه</th><td class="num">استخرهای کشف‌شده: ${fmt(sample.discovered_pools, 0)}؛ کاندیداها: ${fmt(sample.candidates, 0)}؛ معاملات بسته: ${fmt(sample.closed_trades, 0)}</td></tr>
+      <tr><th>زمان حضور در بازار</th><td class="num">${fmt(sample.exposure_seconds, 2)} ثانیه (${sample.exposure_fraction === null || sample.exposure_fraction === undefined ? "UNKNOWN" : fmt(Number(sample.exposure_fraction) * 100, 2) + "%"})</td></tr>
+      <tr><th>منابع داده</th><td class="small">${sources || "—"}</td></tr>
+      <tr><th>هش قواعد ثابت</th><td class="num small">${esc((report.rules && report.rules.hash) || "")}</td></tr>
+    </table>
+    <h3 class="small">معیارها</h3>
+    <table><thead><tr><th>معیار</th><th>مقدار</th></tr></thead><tbody>${metricsHtml(m)}</tbody></table>
+    <p class="small muted">${esc([m.sample_warning, m.assumptions_note].filter(Boolean).join(" "))}</p>
+    <h3 class="small">خط پایه</h3>
+    <div class="small">${baselineHtml}</div>
+    <h3 class="small">تفکیک زمانی (قواعد بدون بهینه‌سازی روی دورهٔ آزمون)</h3>
+    <table>
+      <thead><tr><th>بخش</th><th>معاملات</th><th>نرخ برد</th><th>سود خالص</th><th>انتظار ریاضی</th><th>هشدار</th></tr></thead>
+      <tbody>${segmentRows || '<tr><td colspan="6" class="muted">—</td></tr>'}</tbody>
+    </table>
+    <h3 class="small">همهٔ کاندیداهای کشف‌شده (شامل توقف و ردشده)</h3>
+    <table>
+      <thead><tr><th>نماد</th><th>برچسب</th><th>امتیاز</th><th>اولین مشاهدهٔ محلی</th><th>معامله‌شده</th><th>دلایل</th></tr></thead>
+      <tbody>${candidateRows || '<tr><td colspan="6" class="muted">—</td></tr>'}</tbody>
+    </table>
+    <h3 class="small">محدودیت‌ها</h3>
+    <ul class="small muted">${(report.limitations || []).map((item) => `<li>${esc(item)}</li>`).join("")}</ul>`;
+}
+
+async function runEvaluation() {
+  const button = el("btn-evaluation-run");
+  button.disabled = true;
+  try {
+    const report = await api("/api/evaluations/run", { method: "POST" });
+    renderEvaluation(report);
+  } catch (error) {
+    setBanner(`خطا در ارزیابی: ${error.message}`, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 const TAB_LOADERS = {
   dashboard: loadDashboard,
   tokens: loadTokens,
   journal: loadJournal,
   backtest: loadBacktest,
+  evaluation: loadEvaluation,
 };
 
 function switchTab(tab) {
@@ -457,5 +540,6 @@ document.querySelectorAll("nav.tabs button").forEach((button) => {
 el("btn-scan").addEventListener("click", runScan);
 el("btn-backtest").addEventListener("click", runBacktest);
 el("btn-close-position").addEventListener("click", closePosition);
+el("btn-evaluation-run").addEventListener("click", runEvaluation);
 
 switchTab("dashboard");

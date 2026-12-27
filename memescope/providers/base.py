@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from memescope.models import TokenSnapshot
 
@@ -18,6 +18,10 @@ class ProviderBatch:
     source: str = "unknown"
     synthetic: bool = False
     requests_used: int = 1
+    # Raw provider responses kept verbatim for reconstruction (no secrets).
+    raw_responses: list[dict[str, Any]] = field(default_factory=list)
+    # Normalized OHLCV series; each entry carries provenance and observed_at.
+    ohlcv_series: list[dict[str, Any]] = field(default_factory=list)
 
 
 class MarketDataProvider(Protocol):

@@ -13,6 +13,7 @@ from memescope.config import Config, load_config
 from memescope.providers.base import MarketDataProvider, UnavailableProvider
 from memescope.providers.demo import DemoProvider
 from memescope.providers.dexscreener import DexScreenerReadOnlyProvider
+from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
 from memescope.services import AppServices
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -31,6 +32,8 @@ def build_provider(config: Config) -> MarketDataProvider:
             search_queries=config.dexscreener.search_queries,
             chains=config.dexscreener.chains,
         )
+    if config.data_mode == "geckoterminal" and config.geckoterminal.enabled:
+        return GeckoTerminalReadOnlyProvider(config.geckoterminal)
     return UnavailableProvider("unavailable", "No read-only data provider is configured")
 
 
@@ -106,7 +109,8 @@ def create_app(config: Config | None = None, *, start_background: bool | None = 
                 "app_name": resolved.app.name,
                 "synthetic": bool(services(request).provider.synthetic),
                 "demo_label": resolved.app.demo_mode_label,
-                "scan_interval_seconds": resolved.app.scan_interval_seconds,
+                "scan_interval_seconds": resolved.effective_scan_interval_seconds(),
+                "provider_name": resolved.data_mode,
             },
         )
 
@@ -120,13 +124,24 @@ def create_app(config: Config | None = None, *, start_background: bool | None = 
         cfg = request.app.state.config
         return {
             "paper_trading_only": True,
-            "provider": {"name": svc.provider.name, "synthetic": bool(svc.provider.synthetic)},
+            "provider": {
+                "name": svc.provider.name,
+                "synthetic": bool(svc.provider.synthetic),
+                "discovery_scope": svc.provider_discovery_scope(),
+                "limits": svc.provider_limits(),
+            },
             "data_mode": cfg.data_mode,
             "demo_mode_label": cfg.app.demo_mode_label if svc.provider.synthetic else None,
-            "scan_interval_seconds": cfg.app.scan_interval_seconds,
+            "scan_interval_seconds": cfg.effective_scan_interval_seconds(),
             "stale_after_seconds": cfg.app.stale_after_seconds,
             "max_tokens_per_scan": cfg.app.max_tokens_per_scan,
             "max_requests_per_minute": cfg.app.max_requests_per_minute,
+            "attribution": {
+                "provider": svc.provider.name,
+                "text": "Powered by CoinGecko" if cfg.data_mode == "geckoterminal" else None,
+                "keyless_geckoterminal": cfg.data_mode == "geckoterminal",
+                "documentation": "https://docs.coingecko.com/docs/keyless-public-api",
+            },
             "paper": {
                 "starting_balance_usd": cfg.paper.starting_balance_usd,
                 "max_open_positions": cfg.paper.max_open_positions,
@@ -139,7 +154,9 @@ def create_app(config: Config | None = None, *, start_background: bool | None = 
                 "Paper trading only. Real orders and wallets are not implemented.",
                 "Demo data is SYNTHETIC and is not market data.",
                 "Risk scores are rule outputs, not probabilities or safety guarantees.",
-                "Provider discovery is query-based pair search over returned results, not global coverage of all new pairs.",
+                "Provider discovery is limited: GeckoTerminal new_pools is only the first page (max 20 pools, recent 48h window), not complete Solana coverage.",
+                "OHLCV candles are market marks, not guaranteed executable fill prices; discovery first_seen_at comes only from local observations.",
+                "Stop-loss is checked at scan intervals, not continuously; gaps or missed scans can breach it before the next simulated exit.",
             ],
         }
 
@@ -203,6 +220,21 @@ def create_app(config: Config | None = None, *, start_background: bool | None = 
     def api_backtest_run(request: Request) -> dict:
         try:
             return services(request).run_backtest()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/evaluations/latest")
+    def api_evaluation_latest(request: Request) -> dict:
+        return {"report": services(request).last_evaluation()}
+
+    @app.post("/api/evaluations/run")
+    def api_evaluation_run(request: Request) -> dict:
+        return services(request).run_evaluation()
+
+    @app.post("/api/replay/run")
+    def api_replay_run(request: Request) -> dict:
+        try:
+            return services(request).run_provider_replay()
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 

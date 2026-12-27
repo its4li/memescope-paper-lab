@@ -192,6 +192,60 @@ class DexScreenerConfig(BaseModel):
         return value
 
 
+class GeckoTerminalConfig(BaseModel):
+    """Keyless, read-only GeckoTerminal public API settings.
+
+    Official docs (checked 2026): keyless endpoints share a dynamic IP-based pool of
+    about 5 calls/minute and ask clients to back off exponentially on 429. We enforce
+    a hard ceiling of 5 planned requests per minute, including bounded retry attempts.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    base_url: str = "https://api.geckoterminal.com/api/v2"
+    timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    max_requests_per_minute: int = Field(default=5, ge=1, le=5)
+    max_retries: int = Field(default=1, ge=0, le=2)
+    retry_backoff_seconds: float = Field(default=1.0, ge=0, le=10)
+    ohlcv_pools_per_scan: int = Field(default=1, ge=0, le=4)
+    ohlcv_timeframe: Literal["minute", "hour", "day"] = "minute"
+    ohlcv_aggregate: int = 5
+    ohlcv_limit: int = Field(default=100, ge=1, le=1000)
+    ohlcv_include_empty_intervals: bool = False
+    max_pools_per_page: int = Field(default=20, ge=1, le=20)
+    refresh_seconds: int = Field(default=120, ge=60, le=3600)
+    page: Literal[1] = 1
+    notes: str = ""
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str) -> str:
+        value = value.rstrip("/")
+        if not value.startswith("https://") or len(value) > 200:
+            raise ValueError("base_url must be an https URL")
+        return value
+
+    @model_validator(mode="after")
+    def validate_geckoterminal_limits(self) -> "GeckoTerminalConfig":
+        allowed_aggregates = {"day": {1}, "hour": {1, 4, 12}, "minute": {1, 5, 15}}
+        if self.ohlcv_aggregate not in allowed_aggregates[self.ohlcv_timeframe]:
+            raise ValueError(
+                f"ohlcv_aggregate={self.ohlcv_aggregate} is not documented for timeframe={self.ohlcv_timeframe}"
+            )
+        planned = (1 + self.ohlcv_pools_per_scan) * (1 + self.max_retries)
+        if planned > self.max_requests_per_minute:
+            raise ValueError(
+                "Planned GeckoTerminal requests including retries "
+                f"({planned}/scan) exceed max_requests_per_minute={self.max_requests_per_minute}"
+            )
+        return self
+
+    @property
+    def planned_requests_per_fetch(self) -> int:
+        return (1 + self.ohlcv_pools_per_scan) * (1 + self.max_retries)
+
+
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -201,14 +255,25 @@ class Config(BaseModel):
     backtest: BacktestConfig
     llm: LLMConfig
     dexscreener: DexScreenerConfig = Field(default_factory=DexScreenerConfig)
-    data_mode: Literal["demo", "dexscreener"] = "demo"
+    geckoterminal: GeckoTerminalConfig = Field(default_factory=GeckoTerminalConfig)
+    data_mode: Literal["demo", "dexscreener", "geckoterminal"] = "demo"
     config_path: str = ""
 
     @model_validator(mode="after")
     def validate_cross_section(self) -> "Config":
         if self.data_mode == "dexscreener" and not self.dexscreener.enabled:
             raise ValueError("data_mode=dexscreener requires dexscreener.enabled=true")
+        if self.data_mode == "geckoterminal" and not self.geckoterminal.enabled:
+            raise ValueError("data_mode=geckoterminal requires geckoterminal.enabled=true")
         return self
+
+    def effective_scan_interval_seconds(self) -> int:
+        """Background scan cadence, raised to respect provider refresh limits."""
+
+        interval = int(self.app.scan_interval_seconds)
+        if self.data_mode == "geckoterminal":
+            interval = max(interval, int(self.geckoterminal.refresh_seconds))
+        return interval
 
     def ensure_safe_mode(self) -> None:
         if self.app.paper_trading_only is not True:
@@ -226,6 +291,8 @@ class Config(BaseModel):
             raise ValueError("LLM adapter is disabled in this MVP")
         if self.data_mode == "dexscreener" and not self.dexscreener.enabled:
             raise ValueError("Live provider requested without explicit enablement")
+        if self.data_mode == "geckoterminal" and not self.geckoterminal.enabled:
+            raise ValueError("GeckoTerminal provider requested without explicit enablement")
 
 
 def _parse_bool(value: str) -> bool:
@@ -320,6 +387,25 @@ def load_config(path: str | Path | None = None, environ: dict[str, str] | None =
             env["MEMESCOPE_DEXSCREENER_MAX_REQUESTS_PER_MINUTE"]
         )
     data["dexscreener"] = dex_raw
+
+    gecko_raw = dict(data.get("geckoterminal") or {})
+    if "MEMESCOPE_GECKOTERMINAL_ENABLED" in env:
+        gecko_raw["enabled"] = _parse_bool(env["MEMESCOPE_GECKOTERMINAL_ENABLED"])
+    if "MEMESCOPE_GECKOTERMINAL_BASE_URL" in env:
+        gecko_raw["base_url"] = env["MEMESCOPE_GECKOTERMINAL_BASE_URL"].strip()
+    if "MEMESCOPE_GECKOTERMINAL_TIMEOUT_SECONDS" in env:
+        gecko_raw["timeout_seconds"] = float(env["MEMESCOPE_GECKOTERMINAL_TIMEOUT_SECONDS"])
+    if "MEMESCOPE_GECKOTERMINAL_MAX_REQUESTS_PER_MINUTE" in env:
+        gecko_raw["max_requests_per_minute"] = int(env["MEMESCOPE_GECKOTERMINAL_MAX_REQUESTS_PER_MINUTE"])
+    if "MEMESCOPE_GECKOTERMINAL_MAX_RETRIES" in env:
+        gecko_raw["max_retries"] = int(env["MEMESCOPE_GECKOTERMINAL_MAX_RETRIES"])
+    if "MEMESCOPE_GECKOTERMINAL_RETRY_BACKOFF_SECONDS" in env:
+        gecko_raw["retry_backoff_seconds"] = float(env["MEMESCOPE_GECKOTERMINAL_RETRY_BACKOFF_SECONDS"])
+    if "MEMESCOPE_GECKOTERMINAL_OHLCV_POOLS_PER_SCAN" in env:
+        gecko_raw["ohlcv_pools_per_scan"] = int(env["MEMESCOPE_GECKOTERMINAL_OHLCV_POOLS_PER_SCAN"])
+    if "MEMESCOPE_GECKOTERMINAL_REFRESH_SECONDS" in env:
+        gecko_raw["refresh_seconds"] = int(env["MEMESCOPE_GECKOTERMINAL_REFRESH_SECONDS"])
+    data["geckoterminal"] = gecko_raw
 
     llm_raw = dict(data.get("llm") or {})
     if "MEMESCOPE_LLM_ENABLED" in env:

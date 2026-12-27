@@ -91,6 +91,32 @@ def test_extra_config_keys_are_rejected():
         Config.model_validate(raw)
 
 
+def test_geckoterminal_mode_requires_explicit_enablement_and_respects_refresh():
+    raw = raw_config()
+    raw["data_mode"] = "geckoterminal"
+    raw["geckoterminal"]["enabled"] = False
+    with pytest.raises(ValidationError, match="requires geckoterminal.enabled"):
+        Config.model_validate(raw)
+    raw["geckoterminal"]["enabled"] = True
+    cfg = Config.model_validate(raw)
+    assert cfg.effective_scan_interval_seconds() == max(
+        cfg.app.scan_interval_seconds, cfg.geckoterminal.refresh_seconds
+    )
+    assert cfg.effective_scan_interval_seconds() >= 120
+    # Demo mode keeps the configured app interval unchanged.
+    raw_demo = raw_config()
+    assert Config.model_validate(raw_demo).effective_scan_interval_seconds() == raw_demo["app"]["scan_interval_seconds"]
+
+
+def test_geckoterminal_request_budget_cannot_exceed_five_per_minute():
+    raw = raw_config()
+    raw["geckoterminal"]["enabled"] = True
+    raw["geckoterminal"]["max_retries"] = 2
+    raw["geckoterminal"]["ohlcv_pools_per_scan"] = 2
+    with pytest.raises(ValidationError, match="Planned GeckoTerminal requests"):
+        Config.model_validate(raw)
+
+
 def test_env_override_cannot_enable_llm():
     with pytest.raises(ValidationError):
         load_config(

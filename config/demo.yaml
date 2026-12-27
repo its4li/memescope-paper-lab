@@ -4,6 +4,30 @@
 
 data_mode: "demo"
 
+geckoterminal:
+  # Keyless read-only GeckoTerminal public API. Disabled by default.
+  # Official docs: keyless endpoints share a dynamic IP-based pool of about
+  # 5 requests/minute; back off exponentially on 429. Planned requests below
+  # include the bounded retry attempts and must not exceed the cap.
+  enabled: false
+  base_url: "https://api.geckoterminal.com/api/v2"
+  timeout_seconds: 10
+  max_requests_per_minute: 5
+  max_retries: 1
+  retry_backoff_seconds: 1.0
+  ohlcv_pools_per_scan: 1
+  ohlcv_timeframe: "minute"
+  ohlcv_aggregate: 5
+  ohlcv_limit: 100
+  ohlcv_include_empty_intervals: false
+  max_pools_per_page: 20
+  refresh_seconds: 120
+  page: 1
+  notes: >-
+    Limited discovery feed: first page of latest Solana pools (documented max 20
+    per page, pools created in the past 48h); not complete Solana coverage.
+    OHLCV prices are market marks, not guaranteed executable fill prices.
+
 dexscreener:
   # Optional public, read-only market snapshots. Disabled by default.
   # Discovery scope: this adapter performs query-based pair SEARCH

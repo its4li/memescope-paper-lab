@@ -136,6 +136,16 @@ def test_default_binding_is_loopback(config):
     assert config.app.allow_remote_bind is False
 
 
+def test_provider_configs_introduce_no_wallet_or_credential_fields():
+    from memescope.config import DexScreenerConfig, GeckoTerminalConfig
+
+    forbidden = ("key", "secret", "wallet", "password", "credential", "seed", "mnemonic")
+    for model in (GeckoTerminalConfig, DexScreenerConfig):
+        fields = list(model.model_fields)
+        assert not any(word in field.lower() for field in fields for word in forbidden), fields
+    assert "private_key" not in " ".join(GeckoTerminalConfig.model_fields).lower()
+
+
 def test_llm_cannot_trade_or_alter_limits(config):
     assert config.llm.enabled is False
     assert config.llm.cannot_trade is True

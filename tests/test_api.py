@@ -132,6 +132,52 @@ def test_backtest_api_returns_clear_validation_error_for_unassociable_history(co
         assert "identity" in response.json()["detail"].lower()
 
 
+def test_evaluation_endpoints_and_replay_limits_are_reported(config):
+    app = create_app(config, start_background=False)
+    with TestClient(app) as client:
+        cfg = client.get("/api/config").json()
+        assert cfg["provider"]["discovery_scope"] == "synthetic_fixtures_not_market_data"
+        assert "api_key" not in json.dumps(cfg).lower()
+
+        empty = client.get("/api/evaluations/latest").json()["report"]
+        assert empty is None
+        first = client.post("/api/evaluations/run")
+        assert first.status_code == 200
+        first_report = first.json()
+        assert first_report["sample"]["discovered_pools"] == 0
+        assert first_report["viability"]["status"] == "not_enough_evidence_to_assess_profitability"
+        assert first_report["viability"]["is_proof_of_profitability"] is False
+        assert len(first_report["rules"]["hash"]) == 64
+
+        assert client.post("/api/scans").json()["status"] == "COMPLETED"
+        second = client.post("/api/evaluations/run")
+        assert second.status_code == 200
+        report = second.json()
+        assert report["synthetic"] is True
+        assert "SYNTHETIC" in report["synthetic_warning"]
+        assert report["sample"]["discovered_pools"] == 9
+        assert report["sample"]["candidates"] == 9
+        assert report["sample"]["candidate_labels"]["HOLD_INSUFFICIENT_DATA"] == 3
+        assert report["sample"]["candidate_labels"]["REJECT"] == 5
+        assert len(report["candidates"]) == 9
+        assert any(item["label"] == "REJECT" for item in report["candidates"])
+        assert report["baseline"]["available"] is False
+        assert report["segments"]["no_tuning_on_test"] is True
+        assert report["viability"]["status"] == "not_enough_evidence_to_assess_profitability"
+        assert "NO_CLOSED_PAPER_TRADES" in report["viability"]["reasons"]
+        dashboard = client.get("/api/dashboard").json()
+        assert "Stop-loss is checked only at scan/decision times" in dashboard["stop_loss_check_note"]
+        assert dashboard["stop_loss_check_interval_seconds"] == dashboard["scan_interval_seconds"]
+
+        latest = client.get("/api/evaluations/latest").json()["report"]
+        assert latest is not None
+        assert latest["evaluation_id"] == report["evaluation_id"]
+
+        replay = client.post("/api/replay/run")
+        assert replay.status_code == 400
+        assert "No provider replay bars" in replay.json()["detail"]
+
+
 def test_api_has_no_docs_or_live_order_endpoints(config):
     app = create_app(config, start_background=False)
     with TestClient(app) as client:

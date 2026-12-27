@@ -29,8 +29,10 @@
     <button data-tab="tokens">توکن‌ها و ریسک</button>
     <button data-tab="journal">دفتر روزنامه معاملات</button>
     <button data-tab="backtest">بک‌تست سینتیک</button>
+    <button data-tab="evaluation">ارزیابی شواهد</button>
     <button id="btn-scan" class="btn">اجرای اسکن</button>
     <button id="btn-backtest" class="btn">اجرای بک‌تست</button>
+    <button id="btn-evaluation-run" class="btn">اجرای ارزیابی</button>
     <button id="btn-close-position" class="btn">بستن موقعیت کاغذی</button>
     <a class="btn" href="/api/export.json">خروجی JSON</a>
     <a class="btn" href="/api/tokens.csv">خروجی توکن‌ها CSV</a>
@@ -105,7 +107,9 @@
           </tbody>
         </table>
         <p class="small muted">
-          حداکثر یک موقعیت بازی همزمان. حد ضرر فقط در شبیه‌ساز اعمال می‌شود؛ در بازار واقعی گپ قیمت یا نقدشوندگی کم می‌تواند خروج را متفاوت (و بدتر) کند.
+          حداکثر یک موقعیت بازی همزمان. حد ضرر فقط در شبیه‌ساز اعمال می‌شود و فقط در فواصل اسکن بررسی می‌شود
+          (فاصلهٔ فعلی: {{ scan_interval_seconds }} ثانیه)؛ گپ قیمت، نقدشوندگی کم، اسکن از دست‌رفته یا فروش مسدود
+          می‌تواند پیش از بررسی بعدی، قیمت را از آستانه عبور دهد. داده‌های سینتیک شواهد بازار واقعی نیستند.
         </p>
       </section>
     </section>
@@ -176,7 +180,19 @@
         <p class="muted">هنوز بک‌تست اجرا نشده است. با دکمهٔ «اجرای بک‌تست» فقط روی داده سینتیک اجرا کنید.</p>
       </div>
     </section>
+
+    <section data-tab="evaluation" hidden>
+      <h2>ارزیابی شواهد معاملات کاغذی (نه اثبات سوددهی)</h2>
+      <div id="evaluation-container">
+        <p class="muted">هنوز ارزیابی اجرا نشده است. با دکمهٔ «اجرای ارزیابی» گزارش نمونه، هزینه‌ها، افت سرمایه، خطوط پایه و تفکیک زمانی ساخته می‌شود.</p>
+      </div>
+    </section>
   </main>
+
+  <footer class="footer muted small">
+    دادهٔ اختیاری بازار: GeckoTerminal / CoinGecko — <a href="https://www.coingecko.com/en/api_terms" rel="noopener noreferrer">Powered by CoinGecko</a>.
+    این برنامه فقط کاغذی است و سفارش واقعی ارسال نمی‌کند.
+  </footer>
 
   <script src="/static/app.js"></script>
 </body>

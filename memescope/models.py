@@ -56,15 +56,21 @@ class FieldValue(BaseModel):
     chain: str | None = None
     token_address: str | None = None
     pair_address: str | None = None
+    endpoint: str | None = Field(default=None, max_length=200)
+    query: str | None = Field(default=None, max_length=300)
+    raw_hash: str | None = Field(default=None, max_length=64)
+    source_timestamp: datetime | None = None
 
-    @field_validator("observed_at")
+    @field_validator("observed_at", "source_timestamp")
     @classmethod
-    def normalize_time(cls, value: datetime) -> datetime:
-        return ensure_utc(value)
+    def normalize_time(cls, value: datetime | None) -> datetime | None:
+        return ensure_utc(value) if value is not None else None
 
     def serializable(self) -> dict[str, Any]:
         payload = self.model_dump()
         payload["observed_at"] = to_iso(self.observed_at)
+        if self.source_timestamp is not None:
+            payload["source_timestamp"] = to_iso(self.source_timestamp)
         return payload
 
 
@@ -235,9 +241,8 @@ class HistoricalBar(BaseModel):
             raise ValueError("Invalid OHLC bar")
         if self.low > self.high:
             raise ValueError("Bar low cannot exceed high")
-        if not self.synthetic:
-            # Genuine archived history would require an explicit verified archive provider.
-            raise ValueError("Only clearly labelled synthetic history is enabled in this MVP")
+        if not self.source.strip():
+            raise ValueError("Bar source must be labelled")
         if (
             self.snapshot.chain != self.chain
             or self.snapshot.token_address != self.token_address

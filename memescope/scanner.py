@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import math
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
@@ -10,7 +12,7 @@ from typing import Any
 
 from memescope.config import Config
 from memescope.db import Database, json_dumps, json_loads
-from memescope.models import RiskDecision, TokenSnapshot, ensure_utc, to_iso
+from memescope.models import RiskDecision, TokenSnapshot, ensure_utc, parse_iso, to_iso
 from memescope.paper import PaperEngine
 from memescope.providers.base import MarketDataProvider, ProviderBatch, ProviderError
 from memescope.risk import RiskEngine
@@ -78,8 +80,14 @@ class Scanner:
         self._owner = f"{id(self)}:{uuid.uuid4().hex}"
 
     def _lease_ttl_seconds(self) -> int:
-        timeout = self.config.dexscreener.timeout_seconds if self.provider.synthetic is False else 0
-        return max(120, int(timeout * 8), int(self.config.app.scan_interval_seconds * 2))
+        timeout = getattr(self.provider, "timeout_seconds", None)
+        if timeout is None:
+            timeout = self.config.dexscreener.timeout_seconds if self.provider.synthetic is False else 0
+        return max(
+            120,
+            int(float(timeout) * 8),
+            int(self.config.effective_scan_interval_seconds() * 2),
+        )
 
     def acquire_lease(self, now: datetime, owner_id: str | None = None) -> tuple[bool, str]:
         now = ensure_utc(now)
@@ -114,11 +122,14 @@ class Scanner:
             reserve = 1
             limit = int(self.config.app.max_requests_per_minute)
         else:
-            reserve = max(1, min(3, len(self.config.dexscreener.search_queries)))
-            limit = min(
-                int(self.config.app.max_requests_per_minute),
-                int(self.config.dexscreener.max_requests_per_minute),
-            )
+            planned = getattr(self.provider, "planned_requests", None)
+            if planned is None:
+                planned = max(1, min(3, len(self.config.dexscreener.search_queries)))
+            reserve = max(1, int(planned))
+            provider_limit = getattr(self.provider, "max_requests_per_minute", None)
+            if provider_limit is None:
+                provider_limit = self.config.dexscreener.max_requests_per_minute
+            limit = min(int(self.config.app.max_requests_per_minute), int(provider_limit))
         window_start = now - timedelta(seconds=60)
         with self.db.transaction(immediate=True) as conn:
             conn.execute(
@@ -208,6 +219,193 @@ class Scanner:
                 ),
             )
 
+    def _persist_raw_responses(
+        self, batch: ProviderBatch, scan_id: int, now: datetime
+    ) -> tuple[dict[str, int], int, list[str]]:
+        ref_to_id: dict[str, int] = {}
+        errors: list[str] = []
+        stored = 0
+        for index, record in enumerate(batch.raw_responses or []):
+            if not isinstance(record, dict):
+                errors.append("RAW_RESPONSE_MALFORMED_SKIPPED")
+                continue
+            raw_ref = record.get("raw_ref")
+            body_text = record.get("body_text")
+            raw_hash = record.get("sha256")
+            if not isinstance(raw_ref, str) or not raw_ref or not isinstance(body_text, str) or not isinstance(raw_hash, str):
+                errors.append("RAW_RESPONSE_INCOMPLETE_SKIPPED")
+                continue
+            if hashlib.sha256(body_text.encode("utf-8")).hexdigest() != raw_hash:
+                errors.append(f"RAW_RESPONSE_HASH_MISMATCH:{index}")
+            status_code = record.get("status_code")
+            if status_code is not None:
+                try:
+                    status_code = int(status_code)
+                except (TypeError, ValueError):
+                    status_code = None
+            fetched_raw = record.get("fetched_at")
+            try:
+                fetched_at = ensure_utc(parse_iso(str(fetched_raw))) if fetched_raw else now
+            except ValueError:
+                fetched_at = now
+            params = record.get("params")
+            if not isinstance(params, dict):
+                params = {}
+            try:
+                with self.db.transaction(immediate=True) as conn:
+                    cursor = conn.execute(
+                        """
+                        INSERT INTO provider_raw_responses(
+                            scan_id, provider, kind, endpoint, params_json, query, source_url,
+                            fetched_at, status_code, sha256, body_text, content_type, synthetic, error
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            scan_id, self.provider.name, str(record.get("kind") or "unknown"),
+                            str(record.get("endpoint") or ""), json_dumps(params),
+                            str(record.get("query") or ""), str(record.get("source_url") or ""),
+                            to_iso(fetched_at), status_code, raw_hash, body_text,
+                            str(record.get("content_type") or ""),
+                            1 if bool(record.get("synthetic", self.provider.synthetic)) else 0,
+                            record.get("error") if isinstance(record.get("error"), str) else None,
+                        ),
+                    )
+                    raw_id = int(cursor.lastrowid)
+            except Exception:
+                errors.append("RAW_RESPONSE_PERSIST_FAILED")
+                continue
+            ref_to_id[raw_ref] = raw_id
+            stored += 1
+        return ref_to_id, stored, errors
+
+    def _persist_ohlcv(
+        self,
+        batch: ProviderBatch,
+        scan_id: int,
+        raw_ref_to_id: dict[str, int],
+        now: datetime,
+    ) -> tuple[int, list[str]]:
+        inserted = 0
+        errors: list[str] = []
+        for series in batch.ohlcv_series or []:
+            if not isinstance(series, dict):
+                errors.append("OHLCV_SERIES_MALFORMED_SKIPPED")
+                continue
+            raw_ref = series.get("raw_ref")
+            raw_id = raw_ref_to_id.get(raw_ref) if isinstance(raw_ref, str) else None
+            if raw_id is None:
+                errors.append("OHLCV_RAW_RESPONSE_UNLINKED_SKIPPED")
+                continue
+            series_synthetic = bool(series.get("synthetic", self.provider.synthetic))
+            if series_synthetic != bool(self.provider.synthetic):
+                errors.append("OHLCV_SYNTHETIC_FLAG_MISMATCH_SKIPPED")
+                continue
+            try:
+                chain = str(series["chain"])
+                pool = str(series["pool_address"])
+                token = str(series["token_address"])
+                timeframe = str(series["timeframe"])
+                aggregate = int(series["aggregate"])
+                interval_seconds = int(series["interval_seconds"])
+                currency = str(series["currency"])
+                token_side = str(series["token_side"])
+                observed_at = ensure_utc(parse_iso(str(series["observed_at"])))
+                provider = str(series.get("provider") or self.provider.name)
+                if chain != "solana" or not pool or not token or aggregate <= 0 or interval_seconds <= 0:
+                    raise ValueError("invalid series identity")
+                if observed_at > now + timedelta(seconds=60):
+                    errors.append("OHLCV_FUTURE_OBSERVATION_SKIPPED")
+                    continue
+            except (KeyError, TypeError, ValueError):
+                errors.append("OHLCV_SERIES_INVALID_SKIPPED")
+                continue
+            for candle in series.get("candles") or []:
+                try:
+                    candle_at = ensure_utc(parse_iso(str(candle["candle_at"])))
+                    open_p = float(candle["open"])
+                    high_p = float(candle["high"])
+                    low_p = float(candle["low"])
+                    close_p = float(candle["close"])
+                    volume = float(candle["volume"])
+                    values = (open_p, high_p, low_p, close_p, volume)
+                    if not all(math.isfinite(v) for v in values):
+                        raise ValueError("non-finite")
+                    if min(open_p, high_p, low_p, close_p) <= 0 or volume < 0:
+                        raise ValueError("non-positive price or negative volume")
+                    if high_p < max(open_p, close_p) or low_p > min(open_p, close_p) or low_p > high_p:
+                        raise ValueError("invalid OHLC range")
+                    if candle_at > observed_at:
+                        errors.append("OHLCV_FUTURE_CANDLE_SKIPPED")
+                        continue
+                except (KeyError, TypeError, ValueError):
+                    errors.append("OHLCV_CANDLE_INVALID_SKIPPED")
+                    continue
+                try:
+                    with self.db.transaction(immediate=True) as conn:
+                        cursor = conn.execute(
+                            """
+                            INSERT OR IGNORE INTO ohlcv_candles(
+                                scan_id, raw_response_id, provider, chain, pool_address, token_address,
+                                timeframe, aggregate, candle_at, interval_seconds,
+                                open, high, low, close, volume, currency, token_side,
+                                observed_at, synthetic
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                scan_id, raw_id, provider, chain, pool, token, timeframe, aggregate,
+                                to_iso(candle_at), interval_seconds, open_p, high_p, low_p, close_p,
+                                volume, currency, token_side, to_iso(observed_at),
+                                1 if series_synthetic else 0,
+                            ),
+                        )
+                        inserted += int(cursor.rowcount or 0)
+                except Exception:
+                    errors.append("OHLCV_PERSIST_FAILED")
+        return inserted, errors
+
+    @staticmethod
+    def _record_pool_discovery(
+        conn: Any, snapshot: TokenSnapshot, scan_id: int, now: datetime
+    ) -> None:
+        raw = snapshot.raw if isinstance(snapshot.raw, dict) else {}
+        quote_token = raw.get("quote_token")
+        quote_address = (
+            quote_token.get("address") if isinstance(quote_token, dict) and isinstance(quote_token.get("address"), str)
+            else None
+        )
+        source_created = raw.get("source_created_at")
+        source_created = source_created if isinstance(source_created, str) else None
+        provenance = {
+            "provider": snapshot.source,
+            "observed_at": to_iso(snapshot.observed_at),
+            "fetched_at": to_iso(snapshot.fetched_at),
+            "endpoint": raw.get("endpoint"),
+            "query": raw.get("query"),
+            "raw_hash": raw.get("raw_hash"),
+            "first_seen_policy": "first local scan observation time (UTC); never overwritten",
+        }
+        conn.execute(
+            """
+            INSERT INTO pool_discovery(
+                chain, pool_address, token_address, quote_token_address, symbol, name,
+                first_provider, last_provider, first_seen_at, last_seen_at, first_scan_id,
+                last_scan_id, source_created_at, synthetic, provenance_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chain, pool_address) DO UPDATE SET
+                last_provider = excluded.last_provider,
+                last_seen_at = excluded.last_seen_at,
+                last_scan_id = excluded.last_scan_id,
+                source_created_at = COALESCE(pool_discovery.source_created_at, excluded.source_created_at),
+                provenance_json = excluded.provenance_json
+            """,
+            (
+                snapshot.chain, snapshot.pair_address, snapshot.token_address, quote_address,
+                snapshot.symbol, snapshot.name, snapshot.source, snapshot.source,
+                to_iso(now), to_iso(now), scan_id, scan_id, source_created,
+                1 if snapshot.synthetic else 0, json_dumps(provenance),
+            ),
+        )
+
     async def run_scan(self, *, trigger: str = "manual", now: datetime | None = None) -> ScanOutcome:
         now = ensure_utc(now or datetime.now(timezone.utc))
         acquired, owner = self.acquire_lease(now)
@@ -228,12 +426,19 @@ class Scanner:
         assessment_ids: dict[int, int] = {}
         status = "FAILED"
         meta: dict[str, Any] = {}
+        raw_ref_to_id: dict[str, int] = {}
+        raw_stored = 0
+        ohlcv_stored = 0
 
         try:
             self._mark_orphans(now)
             scan_id = self._create_scan(now, trigger)
             self._reserve_requests(now)
-            timeout_seconds = max(10.0, float(self.config.dexscreener.timeout_seconds) * 4)
+            provider_timeout = getattr(self.provider, "timeout_seconds", None)
+            if provider_timeout is None:
+                provider_timeout = self.config.dexscreener.timeout_seconds
+            planned = int(getattr(self.provider, "planned_requests", 1) or 1)
+            timeout_seconds = max(15.0, float(provider_timeout) * (planned + 1) + 5.0)
             try:
                 batch: ProviderBatch = await asyncio.wait_for(
                     self.provider.fetch(
@@ -260,6 +465,10 @@ class Scanner:
                     meta["provider_source"] = batch.source
                 if batch.synthetic != self.provider.synthetic:
                     errors.append("PROVIDER_SYNTHETIC_FLAG_MISMATCH")
+
+                raw_ref_to_id, raw_stored, raw_errors = self._persist_raw_responses(batch, scan_id, now)
+                errors.extend(raw_errors)
+                meta["raw_responses_stored"] = raw_stored
 
                 seen: set[str] = set()
                 for candidate in batch.snapshots:
@@ -303,6 +512,7 @@ class Scanner:
                                 ),
                             )
                             snapshot_id = int(cursor.lastrowid)
+                            self._record_pool_discovery(conn, snapshot, scan_id, now)
                     except Exception:
                         errors.append("DUPLICATE_OR_INVALID_SNAPSHOT_SKIPPED")
                         continue
@@ -332,6 +542,11 @@ class Scanner:
                     stored_snapshots[snapshot.pair_key] = (snapshot_id, snapshot)
                     decisions_by_pair[snapshot.pair_key] = decision
                     assessment_ids[snapshot_id] = assessment_id
+
+                if batch.ohlcv_series:
+                    ohlcv_stored, ohlcv_errors = self._persist_ohlcv(batch, scan_id, raw_ref_to_id, now)
+                    errors.extend(ohlcv_errors)
+                meta["ohlcv_candles_stored"] = ohlcv_stored
 
                 status = "COMPLETED_WITH_ERRORS" if errors else "COMPLETED"
                 if not batch.snapshots and not errors:
