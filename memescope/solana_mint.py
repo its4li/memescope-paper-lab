@@ -10,7 +10,7 @@ from typing import Any, Protocol
 import httpx
 
 from memescope.config import _validate_https_base_url
-from memescope.models import FieldValue, TokenSnapshot, ensure_utc, to_iso
+from memescope.models import FieldValue, TokenSnapshot, ensure_utc, to_iso, utcnow
 
 SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
@@ -115,6 +115,10 @@ class MintAccountFetch:
     http_status: int | None = None
     synthetic: bool = False
 
+    @property
+    def owner(self) -> str | None:
+        return self.owner_program
+
 
 class GetAccountInfoSource(Protocol):
     async def get_account_info(self, mint_address: str, now: datetime) -> MintAccountFetch:
@@ -140,8 +144,8 @@ class SolanaRpcGetAccountInfoSource:
         self.timeout_seconds = float(timeout_seconds)
         self._transport = transport
 
-    async def get_account_info(self, mint_address: str, now: datetime) -> MintAccountFetch:
-        observed_at = ensure_utc(now)
+    async def get_account_info(self, mint_address: str, now: datetime | None = None) -> MintAccountFetch:
+        observed_at = ensure_utc(now or utcnow())
         address = str(mint_address or "").strip()
         base = {
             "mint_address": address,
@@ -435,7 +439,11 @@ async def fetch_mint_account_info(
             error="RPC_SOURCE_MISSING_GET_ACCOUNT_INFO",
         )
     try:
-        result = method(mint_address, now)
+        now_dt = ensure_utc(now or utcnow())
+        try:
+            result = method(mint_address, now_dt)
+        except TypeError:
+            result = method(mint_address)
         if inspect.isawaitable(result):
             result = await result
     except Exception as exc:
@@ -507,8 +515,12 @@ async def fetch_mint_account_info(
 parse_mint_account = parse_spl_mint_account
 parse_spl_mint = parse_spl_mint_account
 parse_mint = parse_spl_mint_account
+parse_mint_account_data = parse_spl_mint_account
+decode_spl_mint_account = parse_spl_mint_account
 SolanaRpcSource = SolanaRpcGetAccountInfoSource
 SolanaRpcAccountSource = SolanaRpcGetAccountInfoSource
+SolanaGetAccountInfoSource = SolanaRpcGetAccountInfoSource
+SolanaRpcAccountInfoSource = SolanaRpcGetAccountInfoSource
 RpcGetAccountInfoSource = SolanaRpcGetAccountInfoSource
 MintAccountSource = GetAccountInfoSource
 MintAuthoritySource = GetAccountInfoSource
