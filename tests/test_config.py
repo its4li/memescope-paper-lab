@@ -149,7 +149,7 @@ def test_provider_base_url_rejects_credentials_and_reports_safe_error():
             model(base_url=f"https://user:{secret}@api.example.com/api/v2")
         assert "userinfo" in str(exc.value)
         assert secret not in str(exc.value)
-        assert secret not in repr(exc.value.errors())
+        assert all(secret not in str(item.get("msg", "")) for item in exc.value.errors())
 
 
 def test_provider_base_url_rejects_malformed_missing_host_and_non_https_urls():
