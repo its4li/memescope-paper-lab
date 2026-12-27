@@ -99,6 +99,8 @@ up to 20 pools, recent 48h window; not complete Solana coverage).
 - Default audit DB: `data/memescope-smoke.db` (separate from forward paper data; pass `--db PATH` to use
   another database, including `data/memescope.db` to feed the dashboard/paper workflow).
 - `--fixture` uses the deterministic demo provider and labels the output `SYNTHETIC_FIXTURE` (never live).
+- The optional `live-smoke` GitHub Actions workflow (`workflow_dispatch` only) runs this same bounded
+  command without credentials; the regular test workflow remains fully offline.
 - Live output is labelled `LIVE_PROVIDER_DATA`; missing fields, malformed JSON, timeouts, HTTP errors and
   429s are reported concisely with redacted errors and a non-zero exit code where appropriate.
 - Provider attribution: GeckoTerminal / CoinGecko keyless API (`Powered by CoinGecko`). Review the
