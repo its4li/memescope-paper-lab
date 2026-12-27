@@ -118,6 +118,20 @@ def test_manual_paper_close_requires_confirmation_and_reconciles(config):
         assert second.json()["reason"] == "NO_OPEN_PAPER_POSITION"
 
 
+def test_backtest_api_returns_clear_validation_error_for_unassociable_history(config):
+    """A history row whose pair cannot be safely associated is a 400 with a clear detail."""
+
+    app = create_app(config, start_background=False)
+    with TestClient(app) as client:
+        def broken_history(bars):
+            raise ValueError("Bar identity does not match its snapshot pair")
+
+        app.state.services.backtester.run = broken_history
+        response = client.post("/api/backtest")
+        assert response.status_code == 400
+        assert "identity" in response.json()["detail"].lower()
+
+
 def test_api_has_no_docs_or_live_order_endpoints(config):
     app = create_app(config, start_background=False)
     with TestClient(app) as client:
