@@ -32,6 +32,8 @@ const TRADE_STATUS_LABELS = { OPEN: "باز", CLOSED: "بسته" };
 const ORDER_STATUS_LABELS = { FILLED: "پرشده", PARTIAL: "پرشده جزئی", REJECTED: "ردشده", BLOCKED: "مسدود" };
 const SCAN_STATUS_LABELS = {
   COMPLETED: "کامل",
+  COMPLETED_PARTIAL: "کامل جزئی — صف/پوشش ناقص",
+  COMPLETED_PARTIAL_WITH_ERRORS: "کامل جزئی با خطا",
   COMPLETED_WITH_ERRORS: "کامل با خطا",
   FAILED: "ناموفق",
   RUNNING: "در حال اجرا",
@@ -114,11 +116,17 @@ async function loadDashboard() {
     `<span class="muted small">آخرین موفقیت: ${fmtTime(providerStatus.last_success_at)}</span><br>` +
     `<span class="muted small">آخرین خطا: ${lastErrorHtml}</span><br>` +
     `<span class="muted small">تعداد رکوردها: ${fmt(providerStatus.record_count, 0)}</span><br>` +
+    `<span class="muted small">در صف ارزیابی: ${fmt(providerStatus.pending_evaluation_count, 0)}</span><br>` +
     `<span class="muted small">آخرین اسکن: ${fmt(returnedCount, 0)} استخر برگشتی از سرویس‌دهنده</span>` +
     `<div class="muted small">${esc(providerStatus.coverage_note || "")}</div>`;
 
+  const scanCoverage = scan && scan.meta && scan.meta.coverage ? scan.meta.coverage : null;
+  const scanCoverageHtml = scanCoverage
+    ? `<div class="muted small">بازگشتی: ${fmt(scanCoverage.returned, 0)} — ارزیابی‌شده: ${fmt(scanCoverage.evaluated, 0)}` +
+      ` — در صف/معوق: ${fmt(scanCoverage.queued, 0)} — خارج‌شده: ${fmt(scanCoverage.excluded, 0)}</div>`
+    : "";
   el("card-scan").innerHTML = scan
-    ? `${esc(SCAN_STATUS_LABELS[scan.status] || scan.status)} <span class="muted small">دیده‌شده: ${fmt(scan.tokens_seen, 0)}</span>`
+    ? `${esc(SCAN_STATUS_LABELS[scan.status] || scan.status)} <span class="muted small">دیده‌شده: ${fmt(scan.tokens_seen, 0)}</span>${scanCoverageHtml}`
     : "هنوز اسکنی انجام نشده";
   el("card-recon").innerHTML = data.reconciliation && data.reconciliation.ok
     ? '<span class="status-PASS">متراکم</span>'

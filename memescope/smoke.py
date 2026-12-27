@@ -279,6 +279,7 @@ def build_smoke_summary(
             "page": 1,
         },
         "coverage_note": SMOKE_COVERAGE_SYNTHETIC if outcome.synthetic else SMOKE_COVERAGE_LIVE,
+        "scan_coverage": outcome.coverage if isinstance(getattr(outcome, "coverage", None), dict) else {},
     }
 
 

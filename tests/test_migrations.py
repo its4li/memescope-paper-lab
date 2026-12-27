@@ -9,6 +9,7 @@ LEGACY_TABLES = {
     "pool_discovery",
     "ohlcv_candles",
     "evaluation_runs",
+    "pool_evaluation_queue",
 }
 
 
@@ -18,8 +19,8 @@ def _versions(db: Database) -> list[int]:
 
 def test_fresh_database_applies_all_migrations_and_new_tables():
     db = Database(":memory:")
-    assert [version for version, _ in MIGRATIONS] == [1, 2, 3]
-    assert _versions(db) == [1, 2, 3]
+    assert [version for version, _ in MIGRATIONS] == [1, 2, 3, 4]
+    assert _versions(db) == [1, 2, 3, 4]
     tables = {
         row["name"]
         for row in db.fetchall("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -52,7 +53,7 @@ def test_migration_3_is_additive_and_preserves_existing_data(tmp_path):
     connection.close()
 
     db = Database(path)
-    assert _versions(db) == [1, 2, 3]
+    assert _versions(db) == [1, 2, 3, 4]
     portfolio = db.fetchone("SELECT * FROM portfolios WHERE id = 1")
     assert portfolio["starting_balance_usd"] == 30.0
     ledger = db.fetchone("SELECT * FROM ledger WHERE entry_type = 'OPENING_BALANCE'")
@@ -67,7 +68,7 @@ def test_migration_3_is_additive_and_preserves_existing_data(tmp_path):
         "'2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 1, '{}')"
     )
     reopened = Database(path)
-    assert _versions(reopened) == [1, 2, 3]
+    assert _versions(reopened) == [1, 2, 3, 4]
     assert reopened.fetchone("SELECT COUNT(*) AS c FROM pool_discovery")["c"] == 1
 
 
@@ -80,13 +81,38 @@ def test_migration_rollback_is_documented_as_restore_backup_or_drop_new_tables(t
         "INSERT INTO provider_raw_responses(provider, kind, endpoint, fetched_at, sha256, body_text) "
         "VALUES ('fixture', 'new_pools', '/x', '2026-01-01T00:00:00.000Z', 'hash', '{}')"
     )
-    # Simulate the documented rollback path: drop new tables and remove migration 3 marker.
+    # Simulate the documented rollback path for migration 3: drop its new tables and remove its marker.
     with db.transaction(immediate=True) as conn:
         for table in ("evaluation_runs", "ohlcv_candles", "pool_discovery", "provider_raw_responses"):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("DELETE FROM schema_migrations WHERE version = 3")
-    assert _versions(db) == [1, 2]
-    # Re-applying migration 3 works on the rolled-back database.
+    assert _versions(db) == [1, 2, 4]
+    # Re-applying migration 3 works on the rolled-back database while migration 4 remains.
     db.migrate()
-    assert _versions(db) == [1, 2, 3]
+    assert _versions(db) == [1, 2, 3, 4]
     assert db.fetchone("SELECT COUNT(*) AS c FROM provider_raw_responses")["c"] == 0
+
+
+def test_migration_4_queue_table_is_additive_and_rollback_safe(tmp_path):
+    path = tmp_path / "queue_rollback.db"
+    db = Database(path)
+    db.execute(
+        "INSERT INTO pool_discovery(chain, pool_address, token_address, symbol, name, first_provider, "
+        "last_provider, first_seen_at, last_seen_at, synthetic, provenance_json) "
+        "VALUES ('solana', 'pool1', 'token1', 'SYN', 'Synthetic', 'fixture', 'fixture', "
+        "'2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 1, '{}')"
+    )
+    db.execute(
+        "INSERT INTO pool_evaluation_queue(provider, chain, pool_address, token_address, snapshot_json, "
+        "observed_at, fetched_at, first_seen_at, queued_at, synthetic) "
+        "VALUES ('fixture', 'solana', 'pool1', 'token1', '{}', '2026-01-01T00:00:00.000Z', "
+        "'2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 1)"
+    )
+    with db.transaction(immediate=True) as conn:
+        conn.execute("DROP TABLE pool_evaluation_queue")
+        conn.execute("DELETE FROM schema_migrations WHERE version = 4")
+    assert _versions(db) == [1, 2, 3]
+    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_discovery")["c"] == 1
+    db.migrate()
+    assert _versions(db) == [1, 2, 3, 4]
+    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_evaluation_queue")["c"] == 0

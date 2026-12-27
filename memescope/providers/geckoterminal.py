@@ -98,11 +98,13 @@ class GeckoTerminalReadOnlyProvider:
         self.timeout_seconds = config.timeout_seconds
         self.planned_requests = config.planned_requests_per_fetch
         self.max_requests_per_minute = config.max_requests_per_minute
+        self.discovery_limit = config.max_pools_per_page
         self._transport = transport
         self._sleep_fn = sleep_fn or asyncio.sleep
         self._raw_records: list[dict[str, Any]] = []
         self._requests_used = 0
         self._errors: list[str] = []
+        self._coverage: dict[str, Any] = {}
         self._now: datetime | None = None
 
     # ---- public provider interface --------------------------------------
@@ -111,16 +113,24 @@ class GeckoTerminalReadOnlyProvider:
         self._raw_records = []
         self._requests_used = 0
         self._errors = []
+        self._coverage = {
+            "reported_pool_count": 0,
+            "reported_pool_ids": [],
+            "excluded_pools": [],
+            "overflow_count": 0,
+        }
         self._now = ensure_utc(now)
         if chain != "solana":
             return ProviderBatch(
                 snapshots=[], errors=[f"UNSUPPORTED_CHAIN:{chain}"], source=self.name,
                 synthetic=False, requests_used=0, raw_responses=[], ohlcv_series=[],
+                coverage=dict(self._coverage),
             )
         if not self.config.enabled:
             return ProviderBatch(
                 snapshots=[], errors=["GECKOTERMINAL_DISABLED"], source=self.name,
                 synthetic=False, requests_used=0, raw_responses=[], ohlcv_series=[],
+                coverage=dict(self._coverage),
             )
 
         headers = {
@@ -168,6 +178,7 @@ class GeckoTerminalReadOnlyProvider:
             requests_used=self._requests_used,
             raw_responses=list(self._raw_records),
             ohlcv_series=ohlcv_series,
+            coverage=dict(self._coverage),
         )
 
     # ---- HTTP with bounded retries and provenance ------------------------
@@ -189,6 +200,9 @@ class GeckoTerminalReadOnlyProvider:
         last_ref = ""
         last_hash = ""
         for attempt in range(attempts):
+            if self._requests_used >= self.planned_requests:
+                self._errors.append(f"{kind.upper()}_REQUEST_BUDGET_EXHAUSTED")
+                return None, last_ref, last_hash
             self._requests_used += 1
             try:
                 response = await client.get(url, params=params)
@@ -274,6 +288,12 @@ class GeckoTerminalReadOnlyProvider:
         assert self._now is not None
         if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
             self._errors.append("NEW_POOLS_MALFORMED_DATA")
+            self._coverage = {
+                "reported_pool_count": 0,
+                "reported_pool_ids": [],
+                "excluded_pools": [],
+                "overflow_count": 0,
+            }
             return []
         included_by_id: dict[str, dict[str, Any]] = {}
         included = payload.get("included")
@@ -282,6 +302,16 @@ class GeckoTerminalReadOnlyProvider:
                 if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("attributes"), dict):
                     included_by_id[item["id"]] = item["attributes"]
         raw_pools = payload["data"]
+        reported_pool_ids = [
+            _raw_pool_identity(raw_pool, chain, index)
+            for index, raw_pool in enumerate(raw_pools)
+        ]
+        self._coverage = {
+            "reported_pool_count": len(raw_pools),
+            "reported_pool_ids": list(reported_pool_ids),
+            "excluded_pools": [],
+            "overflow_count": 0,
+        }
         if not raw_pools:
             self._errors.append("NEW_POOLS_EMPTY")
             return []
@@ -291,7 +321,16 @@ class GeckoTerminalReadOnlyProvider:
         query = _query_string(params)
         for index, raw_pool in enumerate(raw_pools):
             if len(snapshots) >= target:
-                if index < len(raw_pools):
+                remaining = len(raw_pools) - index
+                if remaining > 0:
+                    self._coverage["overflow_count"] = remaining
+                    for overflow_index in range(index, len(raw_pools)):
+                        self._coverage["excluded_pools"].append(
+                            {
+                                "pool_id": reported_pool_ids[overflow_index],
+                                "reason": "PROVIDER_PAGE_OVERFLOW_OR_TOKEN_LIMIT",
+                            }
+                        )
                     self._errors.append("NEW_POOLS_TRUNCATED_BY_PAGE_OR_TOKEN_LIMIT")
                 break
             try:
@@ -301,11 +340,23 @@ class GeckoTerminalReadOnlyProvider:
                 )
             except ValueError as exc:
                 self._errors.append(f"POOL_SKIPPED:{index}:{exc}")
+                self._coverage["excluded_pools"].append(
+                    {
+                        "pool_id": reported_pool_ids[index],
+                        "reason": f"POOL_SKIPPED:{exc}",
+                    }
+                )
                 continue
             if snapshot is None:
                 continue
             if snapshot.pair_key in seen_keys:
                 self._errors.append(f"DUPLICATE_POOL_SKIPPED:{snapshot.pair_address}")
+                self._coverage["excluded_pools"].append(
+                    {
+                        "pool_id": snapshot.pair_key,
+                        "reason": "DUPLICATE_POOL_SKIPPED",
+                    }
+                )
                 continue
             seen_keys.add(snapshot.pair_key)
             snapshots.append(snapshot)
@@ -574,6 +625,16 @@ class GeckoTerminalReadOnlyProvider:
                 "include_empty_intervals=true. Candles are market marks, not guaranteed executable prices."
             ),
         }
+
+
+def _raw_pool_identity(raw_pool: Any, chain: str, index: int) -> str:
+    if isinstance(raw_pool, dict):
+        attrs = raw_pool.get("attributes")
+        if isinstance(attrs, dict):
+            address = attrs.get("address")
+            if isinstance(address, str) and address.strip():
+                return f"{chain}:{address.strip()}"
+    return f"{chain}:provider_index:{index}"
 
 
 def _relationship_id(relationships: dict[str, Any], name: str) -> str | None:

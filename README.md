@@ -143,11 +143,13 @@ recovery, provider outage handling, backtest timestamp ordering, ledger reconcil
 static proof that no transaction-submitting code path exists. It also covers the GeckoTerminal adapter with
 mocked HTTP transports (rate budget, 429/Retry-After, bounded 5xx retries, 4xx, malformed JSON, incomplete
 pools, duplicate pools, page/limit caps, malformed/future OHLCV candles), raw-response provenance and
-`first_seen_at` immutability, migrations 1→3 and rollback, point-in-time provider replay, baseline/cost
+`first_seen_at` immutability, migrations 1→4 and rollback, point-in-time provider replay, baseline/cost
 math, chronological segments, marked-to-market drawdown, exposure, and evidence-viability thresholds. New
 offline tests cover the one-shot smoke summary, live-vs-synthetic labeling, missing/invalid fields,
 malformed JSON, timeouts, 429 without retry, duplicate pools, UTC timestamps, clean bounded-collection stop,
-provider request-limit enforcement, and provider status fields without making network calls.
+provider request-limit enforcement, provider status fields, full 20-pool page processing, configured-cap
+queue rotation, page overflow accounting, and global request-budget coverage across new_pools + multiple
+OHLCV endpoints without making network calls.
 
 ## Architecture
 
@@ -160,7 +162,7 @@ provider request-limit enforcement, and provider status fields without making ne
 | `memescope/risk.py` | Deterministic explainable risk engine (no network, no LLM, no database access) |
 | `memescope/paper.py` | The only execution code: paper orders, fees, slippage, partial fills, ledger, reconciliation |
 | `memescope/backtest.py` | Isolated in-memory historical simulator with strict timestamp ordering |
-| `memescope/scanner.py` | Rate-limited scan coordinator with database lease against duplicate scanners |
+| `memescope/scanner.py` | Rate-limited scan coordinator with lease, bounded coverage/queue rotation, and DB audit |
 | `memescope/smoke.py` | One-shot keyless GeckoTerminal read-only smoke command and compact audit summary |
 | `memescope/collect.py` | Manually started bounded forward paper-data collection command with clean stop |
 | `memescope/services.py` | Application wiring, provider status, views, backtest persistence, exports |
@@ -201,8 +203,9 @@ All thresholds and weights live in [`config/demo.yaml`](config/demo.yaml) and ar
 
 SQLite is initialized automatically with versioned migrations in `memescope/db.py` (`schema_migrations`).
 Tables: `scans`, `snapshots`, `assessments`, `portfolios`, `positions`, `trades`, `orders`, `ledger`,
-`scan_leases`, `provider_requests`, `backtest_runs`, `equity_marks` (migration 2), and
-`provider_raw_responses`, `pool_discovery`, `ohlcv_candles`, `evaluation_runs` (migration 3).
+`scan_leases`, `provider_requests`, `backtest_runs`, `equity_marks` (migration 2),
+`provider_raw_responses`, `pool_discovery`, `ohlcv_candles`, `evaluation_runs` (migration 3), and
+`pool_evaluation_queue` (migration 4).
 `positions` has a partial unique index enforcing one `OPEN` position. Foreign keys are enabled, WAL mode
 is used for file databases, and `busy_timeout` is set.
 The database path defaults to `data/memescope.db` (git-ignored); delete that file to reset local paper state.
@@ -272,16 +275,25 @@ Official documentation was checked before implementation:
 
 Implemented adapter behavior (no API key, no sign-up, read-only GET only):
 
-- **Conservative request budget:** default `max_requests_per_minute: 5`, `max_retries: 1`,
-  `ohlcv_pools_per_scan: 1`. The upper-bound requests per scan (1 new_pools + 1 OHLCV × 2 attempts = 4)
-  are reserved in SQLite before fetching and must fit within the 5/minute cap. Config validation rejects a
-  plan that exceeds the cap. `base_url` is structurally validated as an HTTPS URL with a valid hostname and
+- **Conservative global request budget:** default `max_requests_per_minute: 5`, `max_retries: 1`,
+  `ohlcv_pools_per_scan: 1`. One budget covers all endpoints used by a scan (`new_pools` plus every OHLCV
+  call, including bounded retries): the upper-bound planned requests `(1 + ohlcv_pools_per_scan) ×
+  (1 + max_retries)` (default 4) are reserved in SQLite before fetching and must fit within the 5/minute
+  cap. The adapter also refuses to exceed its planned request budget at runtime. Config validation rejects a
+  plan above the cap. `base_url` is structurally validated as an HTTPS URL with a valid hostname and
   optional base path; userinfo (`user:password@`), query strings and fragments are rejected so credentials
   cannot leak into requests or stored provenance, and validation errors do not echo the rejected URL.
-- **Refresh/pacing:** `refresh_seconds: 120` is the minimum background scan interval in GeckoTerminal mode
-  (`effective_scan_interval_seconds = max(app.scan_interval_seconds, refresh_seconds)`). Manual scans are
-  still subject to the persistent per-minute request budget. The OHLCV set is selected deterministically
-  from the highest observed-liquidity pools on page 1; only `ohlcv_pools_per_scan` pools get OHLCV calls.
+- **Refresh/pacing and queue rotation:** `refresh_seconds: 120` is the minimum background scan interval in
+  GeckoTerminal mode (`effective_scan_interval_seconds = max(app.scan_interval_seconds, refresh_seconds)`).
+  Manual scans are still subject to the persistent per-minute request budget. The OHLCV set is selected
+  deterministically from the highest observed-liquidity pools on page 1; only `ohlcv_pools_per_scan` pools
+  get OHLCV calls. `max_tokens_per_scan` now defaults to 20 so a full documented `new_pools` page is evaluated
+  without truncation. If it is configured below the returned page size, or the provider returns more than
+  the documented page/configured limit, the remainder is explicitly queued in `pool_evaluation_queue` with
+  stable pool IDs and reasons and rotated across later scans (least-evaluated first) without extra provider
+  requests or silent loss. Scan results include `coverage` counts and IDs for `returned`, `evaluated`,
+  `queued`/`deferred`, and `excluded`; a scan with deferred or overflow candidates is
+  `COMPLETED_PARTIAL` (or `COMPLETED_PARTIAL_WITH_ERRORS`) rather than `COMPLETED`.
 - **Retries:** timeouts/network errors, HTTP 429 and 5xx are retried at most `max_retries` times with
   exponential backoff (`retry_backoff_seconds × 2^attempt`). A numeric `Retry-After` on 429 raises the
   delay, capped at 10 seconds. 4xx (other than 429) and malformed JSON are not retried. Failures are
@@ -325,9 +337,10 @@ All limits and env names are in `config/demo.yaml` and `.env.example`.
   `candle_at`, interval, OHLCV, local `observed_at` (fetch time), provider, pool/token, and synthetic flag.
   OHLCV never inserts a `pool_discovery` row and never sets `first_seen_at`.
 - **Migrations:** migration 3 (`provider_raw_responses`, `pool_discovery`, `ohlcv_candles`,
-  `evaluation_runs`) is additive only; prior tables and rows are untouched. Rollback = restore the pre-v3
-  database backup, or drop the four new tables and remove migration marker 3 (tested); no prior row is
-  rewritten. Migrations run automatically and idempotently on startup.
+  `evaluation_runs`) and migration 4 (`pool_evaluation_queue`) are additive only; prior tables and rows are
+  untouched. Rollback = restore the pre-migration database backup, or drop the new tables and remove the
+  corresponding migration marker (tested); no prior row is rewritten. Migrations run automatically and
+  idempotently on startup.
 - **Point-in-time replay:** `build_provider_replay_bars` requires a locally stored discovery snapshot with
   `observed_at <= decision time` (same chain, pool, token, provider and synthetic label); discovery field
   timestamps are preserved. A bar is admitted only when its OHLCV bucket is complete at the decision time
@@ -503,6 +516,10 @@ closed-trades-only drawdown is kept alongside it under `closed_trades_only_max_d
 - Bounded collection is manually started and finite (no daemon/service auto-start on app launch); live
   GeckoTerminal pools usually still fail closed to `HOLD_INSUFFICIENT_DATA` because `new_pools` lacks most
   critical security fields. That is intentional and is not evidence of profitability.
+- Coverage is explicit but still limited to the first page returned by the provider (max 20 pools, recent
+  48h window). Deferred pools remain in `pool_evaluation_queue` until later scans rotate through them; a
+  scan with pending/deferred or overflow pools reports `COMPLETED_PARTIAL`, and queued observations retain
+  their original source/observed timestamps (so delayed evaluation may fail closed as stale).
 - Provider status in the dashboard/API shows last success, last error, latest observation, record counts,
   source freshness, and a `LIVE_PROVIDER_DATA` vs `SYNTHETIC_FIXTURE` label; it never turns synthetic
   fixtures into live evidence.

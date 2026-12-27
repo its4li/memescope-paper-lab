@@ -91,7 +91,7 @@ class AppConfig(BaseModel):
     allow_remote_bind: bool = False
     utc_timestamps: Literal[True] = True
     ui_locale: str = "fa-IR"
-    max_tokens_per_scan: int = Field(default=12, ge=1, le=50)
+    max_tokens_per_scan: int = Field(default=20, ge=1, le=50)
     scan_interval_seconds: int = Field(default=60, ge=5, le=86400)
     max_requests_per_minute: int = Field(default=30, ge=1, le=300)
     stale_after_seconds: int = Field(default=120, ge=5, le=3600)

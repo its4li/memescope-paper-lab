@@ -33,6 +33,10 @@ def test_dashboard_scan_backtest_and_exports_are_auditable(config):
         assert scan_data["tokens_seen"] == 9
         assert scan_data["held"] == 3
         assert scan_data["rejected"] == 5
+        assert scan_data["coverage"]["returned"] == 9
+        assert scan_data["coverage"]["evaluated"] == 9
+        assert scan_data["coverage"]["queued"] == 0
+        assert scan_data["coverage"]["excluded"] == 0
 
         dashboard = client.get("/api/dashboard").json()
         assert dashboard["paper_trading_only"] is True

@@ -22,6 +22,8 @@ class ProviderBatch:
     raw_responses: list[dict[str, Any]] = field(default_factory=list)
     # Normalized OHLCV series; each entry carries provenance and observed_at.
     ohlcv_series: list[dict[str, Any]] = field(default_factory=list)
+    # Provider-level coverage accounting (reported/overflow/excluded identities). Empty if unsupported.
+    coverage: dict[str, Any] = field(default_factory=dict)
 
 
 class MarketDataProvider(Protocol):

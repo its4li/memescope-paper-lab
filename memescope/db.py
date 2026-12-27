@@ -308,6 +308,37 @@ MIGRATIONS: list[tuple[int, str]] = [
         CREATE INDEX IF NOT EXISTS idx_evaluation_runs_time ON evaluation_runs(run_at DESC, id DESC);
         """,
     ),
+    (
+        4,
+        """
+        CREATE TABLE IF NOT EXISTS pool_evaluation_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider TEXT NOT NULL,
+            chain TEXT NOT NULL,
+            pool_address TEXT NOT NULL,
+            token_address TEXT NOT NULL,
+            snapshot_json TEXT NOT NULL,
+            observed_at TEXT NOT NULL,
+            fetched_at TEXT NOT NULL,
+            first_seen_at TEXT NOT NULL,
+            source_created_at TEXT,
+            queued_at TEXT NOT NULL,
+            queued_scan_id INTEGER REFERENCES scans(id) ON DELETE SET NULL,
+            last_reason TEXT NOT NULL DEFAULT '',
+            synthetic INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'PENDING'
+                CHECK (status IN ('PENDING', 'EVALUATED', 'EXCLUDED')),
+            evaluated_scan_id INTEGER REFERENCES scans(id) ON DELETE SET NULL,
+            evaluated_at TEXT,
+            evaluation_count INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(provider, chain, pool_address)
+        );
+        CREATE INDEX IF NOT EXISTS idx_pool_eval_queue_pending
+            ON pool_evaluation_queue(provider, synthetic, status, evaluation_count, queued_at, id);
+        CREATE INDEX IF NOT EXISTS idx_pool_eval_queue_pool
+            ON pool_evaluation_queue(chain, pool_address);
+        """,
+    ),
 ]
 
 

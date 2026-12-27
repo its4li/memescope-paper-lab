@@ -3,7 +3,10 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 
+import httpx
+
 from memescope.db import Database
+from memescope.models import to_iso
 from memescope.paper import PaperEngine
 from memescope.providers.base import ProviderBatch, ProviderError
 from memescope.providers.demo import DemoProvider
@@ -276,3 +279,239 @@ def test_provider_cannot_inject_unlabelled_synthetic_flag(config, snapshots):
     assert "DUPLICATE_PAIR_SKIPPED" in outcome.errors
     assert db.fetchone("SELECT COUNT(*) AS c FROM snapshots")["c"] == 1
     assert db.fetchone("SELECT synthetic FROM snapshots")["synthetic"] == 1
+
+
+def _many_pools_payload(count: int):
+    from memescope.providers.demo import BASE58_ALPHABET
+    from tests.test_geckoterminal import make_pool, new_pools_payload
+
+    pools = [
+        make_pool(
+            f"T{BASE58_ALPHABET[index]}",
+            liquidity=1000.0 + index,
+            created_at=FIXED_NOW - timedelta(hours=1),
+        )
+        for index in range(count)
+    ]
+    return pools, new_pools_payload(*pools)
+
+
+def _gecko_handler_for_pools(pools, payload, calls, *, fail_first_ohlcv: bool = False):
+    from tests.test_geckoterminal import base_ts, candle, ohlcv_payload
+
+    state = {"ohlcv_failures": 1 if fail_first_ohlcv else 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path.endswith("/new_pools"):
+            return httpx.Response(200, json=payload)
+        if state["ohlcv_failures"] > 0:
+            state["ohlcv_failures"] -= 1
+            return httpx.Response(503, text="temporary fixture unavailable")
+        return httpx.Response(
+            200,
+            json=ohlcv_payload([candle(base_ts(-900), 1.0, 1.1, 0.9, 1.05, 100.0)]),
+        )
+
+    return handler
+
+
+def test_twenty_pool_response_is_fully_evaluated_without_truncation(config):
+    from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
+    from tests.test_geckoterminal import gecko_config
+
+    pools, payload = _many_pools_payload(20)
+    calls: list[str] = []
+    provider = GeckoTerminalReadOnlyProvider(
+        gecko_config(),
+        transport=httpx.MockTransport(
+            _gecko_handler_for_pools(pools, payload, calls)
+        ),
+    )
+    db, paper, scanner = build_scanner(config, provider=provider)
+    assert config.app.max_tokens_per_scan == 20
+    outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    assert outcome.status == "COMPLETED"
+    assert outcome.errors == []
+    assert outcome.tokens_seen == 20
+    coverage = outcome.coverage
+    assert coverage["returned"] == 20
+    assert coverage["evaluated"] == 20
+    assert coverage["queued"] == 0
+    assert coverage["deferred"] == 0
+    assert coverage["excluded"] == 0
+    assert coverage["complete"] is True
+    expected_ids = {f"solana:{pool['data']['attributes']['address']}" for pool in pools}
+    assert set(coverage["returned_pool_ids"]) == expected_ids
+    assert set(coverage["evaluated_pool_ids"]) == expected_ids
+    assert db.fetchone("SELECT COUNT(*) AS c FROM snapshots")["c"] == 20
+    assert db.fetchone("SELECT COUNT(*) AS c FROM assessments")["c"] == 20
+    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_discovery")["c"] == 20
+    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] == 4
+    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] <= provider.max_requests_per_minute <= 5
+    assert sum(path.endswith("/new_pools") for path in calls) == 1
+    serialized = outcome.serializable()
+    assert serialized["coverage"]["returned"] == 20
+    assert serialized["returned"] == 20
+    assert serialized["evaluated"] == 20
+    assert paper.reconcile()["ok"] is True
+
+
+def test_configured_cap_below_page_size_queues_and_rotates_without_loss(config):
+    from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
+    from tests.test_geckoterminal import gecko_config
+
+    config.app.max_tokens_per_scan = 5
+    pools, payload = _many_pools_payload(20)
+    expected_ids = {f"solana:{pool['data']['attributes']['address']}" for pool in pools}
+    calls: list[str] = []
+    provider = GeckoTerminalReadOnlyProvider(
+        gecko_config(ohlcv_pools_per_scan=0, max_retries=0, max_requests_per_minute=5),
+        transport=httpx.MockTransport(
+            _gecko_handler_for_pools(pools, payload, calls)
+        ),
+    )
+    db, paper, scanner = build_scanner(config, provider=provider)
+    evaluated_across_scans: set[str] = set()
+    for index in range(4):
+        outcome = asyncio.run(
+            scanner.run_scan(now=FIXED_NOW + timedelta(seconds=index * 61))
+        )
+        coverage = outcome.coverage
+        assert outcome.status == "COMPLETED_PARTIAL"
+        assert outcome.errors == []
+        assert coverage["returned"] == 20
+        assert coverage["evaluated"] == 5
+        assert coverage["queued"] == 15
+        assert coverage["deferred"] == 15
+        assert coverage["excluded"] == 0
+        assert coverage["complete"] is False
+        assert "CANDIDATES_DEFERRED_TO_QUEUE" in coverage["partial_reasons"]
+        evaluated_now = set(coverage["evaluated_pool_ids"])
+        deferred_now = set(coverage["deferred_pool_ids"])
+        assert len(evaluated_now) == 5
+        assert len(deferred_now) == 15
+        assert evaluated_now.isdisjoint(deferred_now)
+        assert evaluated_now | deferred_now == expected_ids
+        assert all(item["reason"] == "EVALUATION_CAP_DEFERRED" for item in coverage["deferred_pools"])
+        assert evaluated_now.isdisjoint(evaluated_across_scans)
+        evaluated_across_scans |= evaluated_now
+    assert evaluated_across_scans == expected_ids
+    assert db.fetchone("SELECT COUNT(*) AS c FROM snapshots")["c"] == 20
+    assert db.fetchone("SELECT COUNT(*) AS c FROM assessments")["c"] == 20
+    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_discovery")["c"] == 20
+    assert db.fetchone("SELECT COUNT(DISTINCT first_seen_at) AS c FROM pool_discovery")["c"] == 1
+    assert db.fetchone("SELECT first_seen_at FROM pool_discovery LIMIT 1")["first_seen_at"] == to_iso(FIXED_NOW)
+    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_evaluation_queue WHERE status = 'PENDING'")["c"] == 15
+    assert db.fetchone("SELECT MIN(evaluation_count) AS c FROM pool_evaluation_queue")["c"] == 1
+    assert calls and len(calls) == 4
+    assert paper.reconcile()["ok"] is True
+
+
+def test_page_overflow_is_reported_as_partial_with_excluded_ids(config):
+    from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
+    from tests.test_geckoterminal import gecko_config
+
+    pools, payload = _many_pools_payload(25)
+    expected_ids = {f"solana:{pool['data']['attributes']['address']}" for pool in pools}
+    calls: list[str] = []
+    provider = GeckoTerminalReadOnlyProvider(
+        gecko_config(ohlcv_pools_per_scan=0, max_retries=0, max_requests_per_minute=5),
+        transport=httpx.MockTransport(
+            _gecko_handler_for_pools(pools, payload, calls)
+        ),
+    )
+    db, paper, scanner = build_scanner(config, provider=provider)
+    outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    coverage = outcome.coverage
+    assert outcome.status == "COMPLETED_PARTIAL"
+    assert outcome.errors == []
+    assert coverage["returned"] == 25
+    assert coverage["evaluated"] == 20
+    assert coverage["queued"] == 0
+    assert coverage["excluded"] == 5
+    assert coverage["page_overflow"] == 5
+    assert coverage["complete"] is False
+    assert "PROVIDER_PAGE_OVERFLOW_EXCLUDED" in coverage["partial_reasons"]
+    assert "NEW_POOLS_TRUNCATED_BY_PAGE_OR_TOKEN_LIMIT" in coverage["warnings"]
+    assert set(coverage["returned_pool_ids"]) == expected_ids
+    assert set(coverage["evaluated_pool_ids"]) | set(coverage["excluded_pool_ids"]) == expected_ids
+    assert set(coverage["evaluated_pool_ids"]).isdisjoint(coverage["excluded_pool_ids"])
+    assert len(coverage["excluded_pool_ids"]) == 5
+    assert all(
+        item["reason"] == "PROVIDER_PAGE_OVERFLOW_OR_TOKEN_LIMIT"
+        for item in coverage["excluded_pools"]
+    )
+    assert db.fetchone("SELECT COUNT(*) AS c FROM snapshots")["c"] == 20
+    assert db.fetchone("SELECT COUNT(*) AS c FROM assessments")["c"] == 20
+    assert paper.reconcile()["ok"] is True
+
+
+def test_global_request_budget_covers_new_pools_and_multiple_ohlcv(config):
+    from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
+    from tests.test_geckoterminal import gecko_config
+
+    config.app.max_tokens_per_scan = 20
+    pools, payload = _many_pools_payload(20)
+    calls: list[str] = []
+    provider = GeckoTerminalReadOnlyProvider(
+        gecko_config(ohlcv_pools_per_scan=2, max_retries=0, max_requests_per_minute=5),
+        transport=httpx.MockTransport(
+            _gecko_handler_for_pools(pools, payload, calls)
+        ),
+    )
+    assert provider.planned_requests == 3
+    db, paper, scanner = build_scanner(config, provider=provider)
+    first = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    assert first.status == "COMPLETED", first.errors
+    assert first.coverage["evaluated"] == 20
+    assert len(calls) == 3
+    assert sum(path.endswith("/new_pools") for path in calls) == 1
+    assert sum("/ohlcv/" in path for path in calls) == 2
+    assert len(calls) <= provider.planned_requests <= provider.max_requests_per_minute <= 5
+    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] == 3
+    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_raw_responses")["c"] == 3
+
+    limited = asyncio.run(scanner.run_scan(now=FIXED_NOW + timedelta(seconds=30)))
+    assert limited.status == "FAILED"
+    assert any("rate limit" in error.lower() for error in limited.errors)
+    assert len(calls) == 3
+    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] == 3
+
+    later = asyncio.run(scanner.run_scan(now=FIXED_NOW + timedelta(seconds=61)))
+    assert later.status == "COMPLETED", later.errors
+    assert len(calls) == 6
+    assert sum("/ohlcv/" in path for path in calls) == 4
+    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] == 6
+    assert paper.reconcile()["ok"] is True
+
+
+def test_global_request_budget_covers_ohlcv_retries(config):
+    from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
+    from tests.test_geckoterminal import gecko_config
+
+    pools, payload = _many_pools_payload(20)
+    calls: list[str] = []
+
+    async def no_wait(_seconds: float) -> None:
+        return None
+
+    provider = GeckoTerminalReadOnlyProvider(
+        gecko_config(ohlcv_pools_per_scan=1, max_retries=1, max_requests_per_minute=5),
+        transport=httpx.MockTransport(
+            _gecko_handler_for_pools(pools, payload, calls, fail_first_ohlcv=True)
+        ),
+        sleep_fn=no_wait,
+    )
+    assert provider.planned_requests == 4
+    db, paper, scanner = build_scanner(config, provider=provider)
+    outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    assert outcome.status == "COMPLETED", outcome.errors
+    assert outcome.coverage["evaluated"] == 20
+    assert len(calls) == 3  # new_pools (1) + retried OHLCV (2)
+    assert len(calls) <= provider.planned_requests <= provider.max_requests_per_minute <= 5
+    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] == 4
+    limited = asyncio.run(scanner.run_scan(now=FIXED_NOW + timedelta(seconds=30)))
+    assert limited.status == "FAILED"
+    assert len(calls) == 3
+    assert paper.reconcile()["ok"] is True

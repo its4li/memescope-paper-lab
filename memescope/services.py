@@ -340,7 +340,7 @@ class AppServices:
         )
         last_scan_row = self.db.fetchone(
             """
-            SELECT finished_at, started_at, status, error, tokens_seen
+            SELECT finished_at, started_at, status, error, tokens_seen, meta_json
             FROM scans WHERE provider = ? AND synthetic = ? ORDER BY id DESC LIMIT 1
             """,
             (self.provider.name, synthetic_flag),
@@ -391,6 +391,21 @@ class AppServices:
                 (self.provider.name, synthetic_flag),
             )["c"]
         )
+        pending_queue_count = int(
+            self.db.fetchone(
+                """
+                SELECT COUNT(*) AS c FROM pool_evaluation_queue
+                WHERE provider = ? AND synthetic = ? AND status = 'PENDING'
+                """,
+                (self.provider.name, synthetic_flag),
+            )["c"]
+        )
+        last_scan_meta = json_loads(last_scan_row["meta_json"], {}) if last_scan_row is not None else {}
+        last_scan_coverage = (
+            last_scan_meta.get("coverage")
+            if isinstance(last_scan_meta, dict) and isinstance(last_scan_meta.get("coverage"), dict)
+            else {}
+        )
         is_stale = latest is None or age_seconds is None or age_seconds > self.config.app.stale_after_seconds
         source_freshness = "NO_DATA" if latest is None else ("STALE" if is_stale else "FRESH")
         last_error = None
@@ -433,8 +448,26 @@ class AppServices:
             "last_error_at": last_error_at,
             "last_error": last_error,
             "last_scan_returned_count": (
-                int(last_scan_row["tokens_seen"]) if last_scan_row is not None else None
+                int(last_scan_coverage.get("returned"))
+                if isinstance(last_scan_coverage.get("returned"), int)
+                else (int(last_scan_row["tokens_seen"]) if last_scan_row is not None else None)
             ),
+            "last_scan_evaluated_count": (
+                int(last_scan_coverage.get("evaluated"))
+                if isinstance(last_scan_coverage.get("evaluated"), int)
+                else (int(last_scan_row["tokens_seen"]) if last_scan_row is not None else None)
+            ),
+            "last_scan_queued_count": (
+                int(last_scan_coverage.get("queued"))
+                if isinstance(last_scan_coverage.get("queued"), int)
+                else 0
+            ),
+            "last_scan_excluded_count": (
+                int(last_scan_coverage.get("excluded"))
+                if isinstance(last_scan_coverage.get("excluded"), int)
+                else 0
+            ),
+            "pending_evaluation_count": pending_queue_count,
             "record_count": snapshot_count,
             "record_counts": {
                 "snapshots": snapshot_count,
@@ -461,6 +494,7 @@ class AppServices:
             "synthetic": bool(self.provider.synthetic),
             "planned_requests_per_scan": int(getattr(self.provider, "planned_requests", 1) or 1),
             "max_requests_per_minute": getattr(self.provider, "max_requests_per_minute", self.config.app.max_requests_per_minute),
+            "max_tokens_per_scan": int(self.config.app.max_tokens_per_scan),
         }
         if self.config.data_mode == "geckoterminal":
             gecko = self.config.geckoterminal

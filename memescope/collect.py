@@ -84,6 +84,7 @@ class BoundedCollector:
                 "rejected": outcome.rejected,
                 "errors": [redact_error(item) for item in (outcome.errors or [])],
                 "paper_results_count": len(outcome.paper_results or []),
+                "coverage": outcome.coverage if isinstance(getattr(outcome, "coverage", None), dict) else {},
             }
             scans.append(record)
             if index == self.max_scans - 1:
