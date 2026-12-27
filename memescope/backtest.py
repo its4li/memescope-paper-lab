@@ -242,7 +242,7 @@ class BacktestEngine:
                         "score": decision.score,
                         "label": decision.label,
                         "reasons": decision.reasons,
-                        "synthetic": True,
+                        "synthetic": bar.synthetic,
                     }
                 )
             pending_entries = [
