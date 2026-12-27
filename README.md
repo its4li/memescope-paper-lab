@@ -298,13 +298,17 @@ All limits and env names are in `config/demo.yaml` and `.env.example`.
   `not_enough_evidence_to_assess_profitability`, `positive_paper_evidence_but_baseline_not_comparable`, or a
   cautious "encouraging sample … not proof". Even a positive status is explicitly
   `is_proof_of_profitability: false`.
-- The baseline is equal-weight buy-and-hold close-mark context over the **exact same evaluation start/end
-  and exact same discovered pool set** as the strategy report. Opening/closing marks are the latest complete
-  observed candle close at or before each boundary, with a simplified round-trip reduction of
-  `2 × taker_fee_bps + 2 × slippage_bps`. It is retrospective, not point-in-time evidence, ignores pool
-  depth/path and is not executable. If any discovered pool lacks usable baseline data (or period/pool set
-  does not match), the comparison is explicitly `NOT_COMPARABLE`/`INSUFFICIENT_DATA` and no excess-return
-  classification is made; exclusions, period, pool IDs and cost assumptions are reported.
+- The strategy/baseline comparison uses the **same eligible pool cohort** and each pool's exact eligible
+  window `[max(evaluation_start, first_seen_at), evaluation_end]` with equal-weight aggregation. No candle
+  or strategy trade before a pool's eligible start is used on either side; missing/invalid `first_seen_at`
+  excludes that pool visibly and prevents a comparable/excess classification. Baseline marks are
+  close-to-close returns between complete eligible candles inside that window with a simplified round-trip
+  reduction of `2 × taker_fee_bps + 2 × slippage_bps`; strategy per-pool returns use net realized paper PnL
+  over entry notional for closed trades inside the same window (untraded pools count as 0%). The baseline
+  is retrospective, not point-in-time evidence, ignores pool depth/path and is not executable. Outputs
+  report eligible/included/excluded pool IDs, reasons, per-pool start/end, trade exclusions and cost
+  assumptions; if period, cohort or windows are not aligned the result is `NOT_COMPARABLE`/`INSUFFICIENT_DATA`
+  and no excess-return classification is made.
 - **Stop-loss check interval:** forward stop-loss is evaluated only when scans/decisions run (effective
   interval shown in UI/API). Price gaps, thin liquidity, blocked sells, or missed scans can breach the
   threshold before the next check. The 14% stop-loss is an unvalidated demo value, not a guarantee.

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import math
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -82,6 +83,16 @@ def compute_exposure_seconds(
     return {"exposure_seconds": round(total, 3), "trades": details}
 
 
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _baseline_cost_assumption(config: Config) -> dict[str, Any]:
     return {
         "round_trip_fee_bps": 2 * float(config.paper.taker_fee_bps),
@@ -89,7 +100,13 @@ def _baseline_cost_assumption(config: Config) -> dict[str, Any]:
         "round_trip_cost_fraction": (
             2 * float(config.paper.taker_fee_bps) + 2 * float(config.paper.slippage_bps)
         ) / 10000.0,
-        "note": "Simplified round-trip reduction on close marks; pool depth and intraperiod path are not modeled.",
+        "baseline_note": "Simplified round-trip reduction on close marks; pool depth and intraperiod path are not modeled.",
+        "strategy_note": (
+            "Strategy per-pool returns use closed paper trades' realized_pnl_usd (already net of "
+            "simulated fees and slippage) divided by sum(entry_notional_usd) inside the pool's eligible window."
+        ),
+        "configured_taker_fee_bps": float(config.paper.taker_fee_bps),
+        "configured_slippage_bps": float(config.paper.slippage_bps),
     }
 
 
@@ -100,21 +117,23 @@ def baseline_report(
     eval_as_of: datetime,
     *,
     window_start: datetime | None = None,
+    closed_trades: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Equal-weight buy-and-hold close-mark baseline over the exact evaluation period.
+    """Aligned strategy/baseline comparison over each pool's eligible window.
 
-    The eligible universe is every locally discovered pool in the report, and the
-    period boundaries are the report's exact evaluation start/end timestamps. Each
-    pool's opening/closing mark is the latest complete observed candle close at or
-    before the corresponding boundary. If any discovered pool lacks a usable mark
-    or has missing/mismatched data, the comparison is explicitly not comparable so
-    no excess-return classification can be inferred.
+    For every pool, the eligible start is ``max(configured evaluation start,
+    first_seen_at)``. No candle or strategy trade before that timestamp is used on
+    either side. Baseline and strategy are both aggregated equal-weight across the
+    same aligned cohort over the common evaluation end; missing/invalid discovery
+    availability or baseline data is reported explicitly and prevents an
+    excess-return classification.
 
-    This baseline is retrospective close-mark context, not point-in-time evidence.
+    Baseline marks are retrospective close marks, not point-in-time evidence.
     """
 
     as_of = ensure_utc(eval_as_of)
     period_start = ensure_utc(window_start) if window_start is not None else None
+    trades_supplied = closed_trades is not None
     by_pool: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for candle in candles:
         key = (str(candle.get("chain")), str(candle.get("pool_address")))
@@ -142,6 +161,58 @@ def baseline_report(
             for pool_id in eligible_pool_ids
         ]
 
+    normalized_trades: list[dict[str, Any]] = []
+    trade_data_issues: list[dict[str, Any]] = []
+    if trades_supplied:
+        for trade in closed_trades or []:
+            if not isinstance(trade, dict):
+                trade_data_issues.append({"trade_id": None, "reason": "TRADE_NOT_OBJECT"})
+                continue
+            trade_id = trade.get("id")
+            chain_raw = trade.get("chain")
+            pool_raw = trade.get("pair_address")
+            if (
+                not isinstance(chain_raw, str)
+                or not chain_raw.strip()
+                or not isinstance(pool_raw, str)
+                or not pool_raw.strip()
+            ):
+                trade_data_issues.append({"trade_id": trade_id, "reason": "TRADE_POOL_IDENTITY_MISSING"})
+                continue
+            try:
+                opened = parse_iso(str(trade.get("opened_at")))
+                closed = parse_iso(str(trade.get("closed_at")))
+            except ValueError:
+                opened = None
+                closed = None
+            if opened is None or closed is None:
+                trade_data_issues.append({"trade_id": trade_id, "reason": "TRADE_TIMESTAMPS_MISSING_OR_INVALID"})
+                continue
+            opened = ensure_utc(opened)
+            closed = ensure_utc(closed)
+            if closed < opened:
+                trade_data_issues.append({"trade_id": trade_id, "reason": "TRADE_CLOSED_BEFORE_OPENED"})
+                continue
+            realized = _finite_number(trade.get("realized_pnl_usd"))
+            notional = _positive(trade.get("entry_notional_usd"))
+            if realized is None:
+                trade_data_issues.append({"trade_id": trade_id, "reason": "TRADE_REALIZED_PNL_MISSING_OR_INVALID"})
+                continue
+            if notional is None:
+                trade_data_issues.append({"trade_id": trade_id, "reason": "TRADE_ENTRY_NOTIONAL_MISSING_OR_INVALID"})
+                continue
+            normalized_trades.append(
+                {
+                    "trade_id": trade_id,
+                    "pool_id": f"{chain_raw.strip()}:{pool_raw.strip()}",
+                    "opened_at": opened,
+                    "closed_at": closed,
+                    "realized_pnl_usd": realized,
+                    "entry_notional_usd": notional,
+                }
+            )
+
+    eligible_windows: dict[str, tuple[datetime, datetime]] = {}
     if period_start is not None and period_start <= as_of:
         for pool_id in eligible_pool_ids:
             discovery = discovery_by_id[pool_id]
@@ -154,9 +225,29 @@ def baseline_report(
             except ValueError:
                 first_seen = None
             if first_seen is None:
-                skipped.append({"pool_id": pool_id, "pool_address": pool, "reason": "MISSING_FIRST_SEEN_AT"})
+                skipped.append(
+                    {
+                        "pool_id": pool_id,
+                        "pool_address": pool,
+                        "reason": "MISSING_OR_INVALID_FIRST_SEEN_AT",
+                    }
+                )
                 continue
+            first_seen = ensure_utc(first_seen)
+            eligible_start = max(period_start, first_seen)
+            if eligible_start > as_of:
+                skipped.append(
+                    {
+                        "pool_id": pool_id,
+                        "pool_address": pool,
+                        "first_seen_at": to_iso(first_seen),
+                        "reason": "FIRST_SEEN_AFTER_EVALUATION_END",
+                    }
+                )
+                continue
+            eligible_windows[pool_id] = (eligible_start, as_of)
             valid_by_candle: dict[datetime, dict[str, Any]] = {}
+            pre_eligible_candles = 0
             for candle in by_pool.get((chain, pool), []):
                 if bool(candle.get("synthetic")) != synthetic:
                     continue
@@ -169,6 +260,9 @@ def baseline_report(
                         continue
                     observed_at = ensure_utc(parse_iso(str(observed_raw)))
                 except ValueError:
+                    continue
+                if candle_at < eligible_start or observed_at < eligible_start:
+                    pre_eligible_candles += 1
                     continue
                 interval = int(candle.get("interval_seconds") or 0)
                 if interval <= 0:
@@ -183,33 +277,27 @@ def baseline_report(
                 if previous is None or ensure_utc(parse_iso(str(previous["observed_at"]))) < observed_at:
                     valid_by_candle[candle_at] = {
                         **candle,
+                        "_candle_at": candle_at,
                         "_complete_at": complete_at,
                         "_close": close,
                         "_observed_at": observed_at,
                     }
             series = [valid_by_candle[key] for key in sorted(valid_by_candle)]
-            opening = [item for item in series if item["_complete_at"] <= period_start]
-            if not opening:
+            if len(series) < 2:
                 skipped.append(
                     {
                         "pool_id": pool_id,
                         "pool_address": pool,
-                        "reason": "NO_OPENING_MARK_AT_OR_BEFORE_EVALUATION_START",
+                        "first_seen_at": to_iso(first_seen),
+                        "eligible_start": to_iso(eligible_start),
+                        "eligible_end": to_iso(as_of),
+                        "pre_eligible_candles_excluded": pre_eligible_candles,
+                        "reason": "FEWER_THAN_TWO_ELIGIBLE_COMPLETE_CANDLES",
                     }
                 )
                 continue
-            start_mark = opening[-1]
-            closing = [item for item in series if item["_complete_at"] <= as_of]
-            if not closing or closing[-1]["_complete_at"] <= period_start:
-                skipped.append(
-                    {
-                        "pool_id": pool_id,
-                        "pool_address": pool,
-                        "reason": "NO_COMPLETE_CANDLE_INSIDE_EVALUATION_WINDOW",
-                    }
-                )
-                continue
-            end_mark = closing[-1]
+            start_mark = series[0]
+            end_mark = series[-1]
             first_close = start_mark["_close"]
             last_close = end_mark["_close"]
             gross = last_close / first_close - 1.0
@@ -222,28 +310,159 @@ def baseline_report(
                     "symbol": symbol,
                     "synthetic": synthetic,
                     "provider": provider,
+                    "first_seen_at": to_iso(first_seen),
+                    "eligible_start": to_iso(eligible_start),
+                    "eligible_end": to_iso(as_of),
+                    "eligible_start_policy": "max(configured_evaluation_start, first_seen_at)",
+                    "pre_eligible_candles_excluded": pre_eligible_candles,
                     "candle_count": len(series),
                     "first_candle_at": to_iso(start_mark["_complete_at"]),
                     "last_candle_at": to_iso(end_mark["_complete_at"]),
+                    "opening_candle_at": to_iso(start_mark["_candle_at"]),
+                    "closing_candle_at": to_iso(end_mark["_candle_at"]),
                     "opening_mark_completed_at": to_iso(start_mark["_complete_at"]),
                     "closing_mark_completed_at": to_iso(end_mark["_complete_at"]),
                     "opening_mark_observed_at": to_iso(start_mark["_observed_at"]),
                     "closing_mark_observed_at": to_iso(end_mark["_observed_at"]),
-                    "opening_before_first_seen": start_mark["_complete_at"] < ensure_utc(first_seen),
+                    "opening_before_first_seen": False,
                     "first_close_mark": first_close,
                     "last_close_mark": last_close,
                     "gross_return_pct": round(gross * 100.0, 6),
                     "net_return_pct": round(net * 100.0, 6),
                     "execution_quality": "close_mark_not_executable",
+                    "strategy_window_start": to_iso(eligible_start),
+                    "strategy_window_end": to_iso(as_of),
                 }
             )
 
+    trades_by_pool: dict[str, list[dict[str, Any]]] = {}
+    trades_outside_cohort: list[dict[str, Any]] = []
+    trades_outside_window: list[dict[str, Any]] = []
+    for trade in normalized_trades:
+        window = eligible_windows.get(trade["pool_id"])
+        if window is None:
+            trades_outside_cohort.append(
+                {
+                    "trade_id": trade["trade_id"],
+                    "pool_id": trade["pool_id"],
+                    "reason": "POOL_NOT_IN_ELIGIBLE_COHORT",
+                }
+            )
+            continue
+        eligible_start, eligible_end = window
+        if trade["opened_at"] < eligible_start or trade["closed_at"] > eligible_end:
+            trades_outside_window.append(
+                {
+                    "trade_id": trade["trade_id"],
+                    "pool_id": trade["pool_id"],
+                    "opened_at": to_iso(trade["opened_at"]),
+                    "closed_at": to_iso(trade["closed_at"]),
+                    "eligible_start": to_iso(eligible_start),
+                    "eligible_end": to_iso(eligible_end),
+                    "reason": "TRADE_OUTSIDE_POOL_ELIGIBLE_WINDOW",
+                }
+            )
+            continue
+        trades_by_pool.setdefault(trade["pool_id"], []).append(trade)
+
+    strategy_unavailable_pool_ids: list[str] = []
+    for pool in per_pool:
+        pool_id = pool["pool_id"]
+        pool_trades = trades_by_pool.get(pool_id, [])
+        if not trades_supplied:
+            pool.update(
+                {
+                    "strategy_closed_trade_count": 0,
+                    "strategy_deployed_notional_usd": 0.0,
+                    "strategy_net_pnl_usd": 0.0,
+                    "strategy_net_return_pct": None,
+                    "strategy_return_basis": "STRATEGY_TRADE_DATA_NOT_PROVIDED",
+                }
+            )
+            continue
+        if not pool_trades:
+            pool.update(
+                {
+                    "strategy_closed_trade_count": 0,
+                    "strategy_deployed_notional_usd": 0.0,
+                    "strategy_net_pnl_usd": 0.0,
+                    "strategy_net_return_pct": 0.0,
+                    "strategy_return_basis": "untraded_pool_equal_weight_zero_return",
+                }
+            )
+            continue
+        total_pnl = sum(item["realized_pnl_usd"] for item in pool_trades)
+        total_notional = sum(item["entry_notional_usd"] for item in pool_trades)
+        if total_notional <= 0:
+            strategy_unavailable_pool_ids.append(pool_id)
+            pool.update(
+                {
+                    "strategy_closed_trade_count": len(pool_trades),
+                    "strategy_deployed_notional_usd": round(total_notional, 8),
+                    "strategy_net_pnl_usd": round(total_pnl, 8),
+                    "strategy_net_return_pct": None,
+                    "strategy_return_basis": "UNAVAILABLE_NON_POSITIVE_ENTRY_NOTIONAL",
+                }
+            )
+            continue
+        strategy_return = total_pnl / total_notional * 100.0
+        pool.update(
+            {
+                "strategy_closed_trade_count": len(pool_trades),
+                "strategy_deployed_notional_usd": round(total_notional, 8),
+                "strategy_net_pnl_usd": round(total_pnl, 8),
+                "strategy_net_return_pct": round(strategy_return, 6),
+                "strategy_return_basis": (
+                    "sum(realized_pnl_usd)/sum(entry_notional_usd) for closed paper trades "
+                    "inside [eligible_start, eligible_end]"
+                ),
+            }
+        )
+    for pool_id, items in trades_by_pool.items():
+        if not any(pool["pool_id"] == pool_id for pool in per_pool):
+            for item in items:
+                trades_outside_cohort.append(
+                    {
+                        "trade_id": item["trade_id"],
+                        "pool_id": pool_id,
+                        "reason": "POOL_BASELINE_DATA_UNAVAILABLE",
+                    }
+                )
+
     included_pool_ids = sorted(pool["pool_id"] for pool in per_pool)
     excluded_pool_ids = sorted(set(eligible_pool_ids) - set(included_pool_ids))
+    aligned_cohort_pool_ids = sorted(
+        pool["pool_id"]
+        for pool in per_pool
+        if trades_supplied and pool.get("strategy_net_return_pct") is not None
+    )
+    aligned_cohort_pool_ids = [
+        pool_id for pool_id in aligned_cohort_pool_ids if pool_id in included_pool_ids
+    ]
     period = {
         "start": to_iso(period_start) if period_start is not None else None,
         "end": to_iso(as_of),
     }
+    pool_eligible_windows = {
+        pool_id: {
+            "start": to_iso(start),
+            "end": to_iso(end),
+            "basis": "max(configured_evaluation_start, first_seen_at)",
+        }
+        for pool_id, (start, end) in sorted(eligible_windows.items())
+    }
+    alignment_reasons: list[str] = []
+    if not trades_supplied:
+        alignment_reasons.append("STRATEGY_TRADE_DATA_NOT_PROVIDED")
+    if trade_data_issues:
+        alignment_reasons.append("STRATEGY_TRADE_DATA_UNALIGNABLE")
+    if trades_outside_cohort:
+        alignment_reasons.append("STRATEGY_TRADES_OUTSIDE_ELIGIBLE_COHORT")
+    if strategy_unavailable_pool_ids:
+        alignment_reasons.append("STRATEGY_RETURNS_UNAVAILABLE_FOR_POOLS")
+    if excluded_pool_ids:
+        alignment_reasons.append("INCOMPLETE_ELIGIBLE_POOL_COHORT")
+
     reasons: list[str] = []
     if not eligible_pool_ids:
         reasons.append("NO_DISCOVERED_POOLS")
@@ -253,47 +472,96 @@ def baseline_report(
         reasons.append("EVALUATION_WINDOW_START_AFTER_END")
     if excluded_pool_ids:
         reasons.append("MISSING_OR_INCOMPLETE_BASELINE_DATA_FOR_POOLS")
+    reasons.extend(alignment_reasons)
     available = bool(per_pool)
     pool_set_matches = bool(eligible_pool_ids) and included_pool_ids == eligible_pool_ids and not skipped
-    comparable = bool(
-        available and pool_set_matches and period_start is not None and period_start <= as_of
+    aligned = bool(
+        available
+        and period_start is not None
+        and period_start <= as_of
+        and pool_set_matches
+        and not alignment_reasons
+        and aligned_cohort_pool_ids == eligible_pool_ids
     )
     if not available and not reasons:
         reasons.append("NO_VALID_COMPLETE_OHLCV_FOR_DISCOVERED_POOLS")
+    reasons = sorted(set(reasons))
+    baseline_equal_net = None
+    if available:
+        baseline_equal_net = round(
+            sum(p["net_return_pct"] for p in per_pool) / len(per_pool), 6
+        )
+    strategy_equal_net = None
+    if per_pool and len(aligned_cohort_pool_ids) == len(per_pool):
+        strategy_equal_net = round(
+            sum(float(p["strategy_net_return_pct"]) for p in per_pool) / len(per_pool), 6
+        )
     comparison = {
-        "comparable": comparable,
+        "comparable": aligned,
         "status": (
-            "COMPARABLE" if comparable else
-            "NOT_COMPARABLE" if available else
+            "COMPARABLE" if aligned else
+            "NOT_COMPARABLE" if available or eligible_pool_ids else
             "INSUFFICIENT_DATA"
         ),
         "reasons": reasons,
         "period": period,
         "eligible_pool_ids": eligible_pool_ids,
+        "eligible_pool_count": len(eligible_pool_ids),
         "included_pool_ids": included_pool_ids,
         "excluded_pool_ids": excluded_pool_ids,
+        "aligned_cohort_pool_ids": aligned_cohort_pool_ids,
+        "aligned_cohort_pool_count": len(aligned_cohort_pool_ids),
         "pool_set_matches": bool(pool_set_matches),
+        "pool_eligible_windows": pool_eligible_windows,
+        "eligible_start_policy": "max(configured_evaluation_start, first_seen_at)",
         "excluded_pools": skipped,
+        "strategy_trade_exclusions": {
+            "invalid_or_unassignable_trades": trade_data_issues,
+            "trades_outside_cohort": trades_outside_cohort,
+            "trades_outside_eligible_window": trades_outside_window,
+        },
+        "strategy_unavailable_pool_ids": strategy_unavailable_pool_ids,
+        "strategy_baseline_aligned": aligned,
+        "baseline_equal_weight_net_return_pct": baseline_equal_net,
+        "strategy_equal_weight_net_return_pct": strategy_equal_net,
+        "aggregation": {
+            "method": "equal_weight_across_aligned_cohort",
+            "weighting": "each eligible pool has equal weight; untraded pools count as 0% strategy return",
+            "strategy_return_basis": (
+                "sum(realized_pnl_usd)/sum(entry_notional_usd) per pool over closed paper trades "
+                "inside [max(evaluation_start, first_seen_at), evaluation_end]"
+            ),
+            "baseline_return_basis": (
+                "close-to-close mark return from first complete eligible candle starting at/after "
+                "eligible_start to last complete candle at/before evaluation_end"
+            ),
+        },
         "method": "equal_weight_buy_and_hold_close_mark",
-        "mark_policy": "latest_complete_observed_candle_close_at_or_before_boundary",
+        "mark_policy": "first_to_last_complete_eligible_candle_close_within_eligible_window",
         "cost_assumption": cost_assumption,
         "retrospective_close_mark": True,
         "point_in_time_evidence": False,
         "note": (
-            "Comparable only when every locally discovered pool has usable complete OHLCV "
-            "over the exact same evaluation start/end as the strategy report."
+            "Comparable only when every locally discovered pool has trustworthy availability time, "
+            "complete baseline marks, and aligned strategy returns over each pool's exact eligible "
+            "window [max(configured_start, first_seen_at), common_end]."
         ),
     }
     base_fields: dict[str, Any] = {
         "method": "equal_weight_buy_and_hold_close_mark",
         "execution_quality": "close_mark_not_executable",
-        "comparable": comparable,
+        "comparable": aligned,
         "comparison_status": comparison["status"],
         "cost_assumption": cost_assumption,
         "period": period,
         "eligible_pool_ids": eligible_pool_ids,
+        "eligible_pool_count": len(eligible_pool_ids),
         "included_pool_ids": included_pool_ids,
         "excluded_pool_ids": excluded_pool_ids,
+        "aligned_cohort_pool_ids": aligned_cohort_pool_ids,
+        "aligned_cohort_pool_count": len(aligned_cohort_pool_ids),
+        "pool_eligible_windows": pool_eligible_windows,
+        "eligibility_policy": "max(configured_evaluation_start, first_seen_at)",
         "pool_ids": included_pool_ids,
         "pool_count": len(per_pool),
         "pools": per_pool,
@@ -313,16 +581,19 @@ def baseline_report(
             "reason": reasons[0] if reasons else "NO_VALID_COMPLETE_OHLCV_FOR_DISCOVERED_POOLS",
             "synthetic": None,
             "mixed_sources": False,
+            "equal_weight_gross_return_pct": None,
+            "equal_weight_net_return_pct": None,
+            "strategy_equal_weight_net_return_pct": None,
         }
     equal_weight_gross = sum(p["gross_return_pct"] for p in per_pool) / len(per_pool)
-    equal_weight_net = sum(p["net_return_pct"] for p in per_pool) / len(per_pool)
     synthetic_flags = {bool(p["synthetic"]) for p in per_pool}
     return {
         **base_fields,
         "available": True,
         "reason": None,
         "equal_weight_gross_return_pct": round(equal_weight_gross, 6),
-        "equal_weight_net_return_pct": round(equal_weight_net, 6),
+        "equal_weight_net_return_pct": baseline_equal_net,
+        "strategy_equal_weight_net_return_pct": strategy_equal_net,
         "synthetic": all(synthetic_flags) if len(synthetic_flags) == 1 else None,
         "mixed_sources": len(synthetic_flags) > 1,
     }
@@ -380,7 +651,7 @@ def build_segments(
 
 
 def _baseline_comparable(baseline: dict[str, Any]) -> bool:
-    """True only when the baseline covers the same period and exact same pool set."""
+    """True only when strategy and baseline cohorts and eligible windows align."""
 
     if not isinstance(baseline, dict) or not baseline.get("available"):
         return False
@@ -389,13 +660,19 @@ def _baseline_comparable(baseline: dict[str, Any]) -> bool:
         return False
     eligible = comparison.get("eligible_pool_ids")
     included = comparison.get("included_pool_ids")
+    aligned = comparison.get("aligned_cohort_pool_ids")
     return bool(
         comparison.get("comparable") is True
         and comparison.get("period_matches_report_window", True) is True
+        and comparison.get("eligible_windows_match_report_window", True) is True
         and comparison.get("pool_set_matches") is True
+        and comparison.get("strategy_baseline_aligned") is True
         and isinstance(eligible, list)
         and bool(eligible)
         and eligible == included
+        and eligible == aligned
+        and comparison.get("strategy_equal_weight_net_return_pct") is not None
+        and comparison.get("baseline_equal_weight_net_return_pct") is not None
         and not comparison.get("excluded_pool_ids")
         and not comparison.get("excluded_pools")
     )
@@ -407,7 +684,7 @@ def _normalize_baseline_comparison(
     window_start: datetime,
     window_end: datetime,
 ) -> dict[str, Any]:
-    """Re-check a computed/overridden baseline against this report window and pool set."""
+    """Re-check computed/overridden baseline against this report's window and cohort."""
 
     if not isinstance(baseline, dict):
         return baseline
@@ -418,15 +695,34 @@ def _normalize_baseline_comparison(
         else {}
     )
     reasons = [str(item) for item in (comparison.get("reasons") or [])]
-    expected_ids = sorted(
-        {
-            f"{discovery.get('chain')}:{discovery.get('pool_address')}"
-            for discovery in discoveries
-            if isinstance(discovery, dict)
-            and discovery.get("chain") is not None
-            and discovery.get("pool_address") is not None
+    discovery_by_id: dict[str, dict[str, Any]] = {}
+    for discovery in discoveries:
+        if not isinstance(discovery, dict):
+            continue
+        if discovery.get("chain") is None or discovery.get("pool_address") is None:
+            continue
+        pool_id = f"{discovery.get('chain')}:{discovery.get('pool_address')}"
+        discovery_by_id.setdefault(pool_id, discovery)
+    expected_ids = sorted(discovery_by_id)
+    expected_windows: dict[str, dict[str, str]] = {}
+    expected_windows_complete = bool(expected_ids)
+    for pool_id in expected_ids:
+        try:
+            first_seen = parse_iso(str(discovery_by_id[pool_id].get("first_seen_at")))
+        except ValueError:
+            first_seen = None
+        if first_seen is None:
+            expected_windows_complete = False
+            continue
+        eligible_start = max(ensure_utc(window_start), ensure_utc(first_seen))
+        eligible_end = ensure_utc(window_end)
+        if eligible_start > eligible_end:
+            expected_windows_complete = False
+            continue
+        expected_windows[pool_id] = {
+            "start": to_iso(eligible_start),
+            "end": to_iso(eligible_end),
         }
-    )
     period = comparison.get("period") or normalized.get("period") or {}
     period_start = parse_iso(period.get("start")) if isinstance(period, dict) else None
     period_end = parse_iso(period.get("end")) if isinstance(period, dict) else None
@@ -452,13 +748,53 @@ def _normalize_baseline_comparison(
     )
     if not pool_set_matches:
         reasons.append("BASELINE_POOL_SET_DOES_NOT_MATCH_STRATEGY_POOLS")
+    baseline_windows = comparison.get("pool_eligible_windows")
+    windows_match = bool(
+        expected_windows_complete
+        and isinstance(baseline_windows, dict)
+        and set(baseline_windows) == set(expected_ids)
+    )
+    if windows_match:
+        for pool_id in expected_ids:
+            entry = baseline_windows.get(pool_id)
+            if not isinstance(entry, dict):
+                windows_match = False
+                break
+            try:
+                entry_start = parse_iso(str(entry.get("start")))
+                entry_end = parse_iso(str(entry.get("end")))
+            except ValueError:
+                entry_start = None
+                entry_end = None
+            expected = expected_windows[pool_id]
+            if (
+                entry_start is None
+                or entry_end is None
+                or to_iso(ensure_utc(entry_start)) != expected["start"]
+                or to_iso(ensure_utc(entry_end)) != expected["end"]
+            ):
+                windows_match = False
+                break
+    if not windows_match:
+        reasons.append("BASELINE_POOL_ELIGIBLE_WINDOWS_DO_NOT_MATCH")
+    strategy_aligned = bool(
+        comparison.get("strategy_baseline_aligned") is True
+        and comparison.get("aligned_cohort_pool_ids") == expected_ids
+        and comparison.get("strategy_equal_weight_net_return_pct") is not None
+        and comparison.get("baseline_equal_weight_net_return_pct") is not None
+    )
+    if not strategy_aligned:
+        reasons.append("BASELINE_STRATEGY_COHORTS_OR_WINDOWS_NOT_ALIGNED")
     comparable = bool(
         normalized.get("available")
         and comparison.get("comparable") is True
         and period_matches
         and pool_set_matches
+        and windows_match
+        and strategy_aligned
     )
     comparison["comparable"] = comparable
+    comparison["strategy_baseline_aligned"] = comparable
     if comparable:
         comparison["status"] = "COMPARABLE"
     elif normalized.get("available") or comparison.get("eligible_pool_ids"):
@@ -468,13 +804,17 @@ def _normalize_baseline_comparison(
     comparison["reasons"] = sorted(set(reasons))
     comparison["period_matches_report_window"] = period_matches
     comparison["pool_set_matches"] = pool_set_matches
+    comparison["eligible_windows_match_report_window"] = windows_match
     comparison["expected_strategy_pool_ids"] = expected_ids
+    comparison["expected_pool_eligible_windows"] = expected_windows
     if not isinstance(comparison.get("period"), dict):
         comparison["period"] = {
             "start": to_iso(window_start),
             "end": to_iso(window_end),
         }
     normalized["comparison"] = comparison
+    normalized["comparable"] = comparable
+    normalized["comparison_status"] = comparison["status"]
     return normalized
 
 
@@ -494,17 +834,23 @@ def viability_assessment(
     comparison = baseline.get("comparison") if isinstance(baseline.get("comparison"), dict) else {}
     baseline_comparable = _baseline_comparable(baseline)
     baseline_return_pct = None
-    if baseline_comparable and baseline.get("equal_weight_net_return_pct") is not None:
-        baseline_return_pct = float(baseline["equal_weight_net_return_pct"])
+    strategy_aligned_return_pct = None
+    if baseline_comparable:
+        baseline_return_pct = _finite_number(comparison.get("baseline_equal_weight_net_return_pct"))
+        strategy_aligned_return_pct = _finite_number(comparison.get("strategy_equal_weight_net_return_pct"))
     excess_return_pct_points = None
-    if baseline_comparable and realized_return_pct is not None and baseline_return_pct is not None:
-        excess_return_pct_points = round(realized_return_pct - baseline_return_pct, 6)
+    if (
+        baseline_comparable
+        and strategy_aligned_return_pct is not None
+        and baseline_return_pct is not None
+    ):
+        excess_return_pct_points = round(strategy_aligned_return_pct - baseline_return_pct, 6)
     caveats = [
         "Paper trading only; no real orders, fills, or execution guarantees.",
         "Results are descriptive and not proof of future returns.",
         "OHLCV close-mark baselines are not executable prices and are retrospective, not point-in-time evidence.",
         "Thresholds (score 65, 14% stop-loss) are unvalidated demo settings.",
-        "Excess-return classification requires identical evaluation window and exact same pool set; otherwise it is not comparable.",
+        "Excess-return classification compares equal-weight per-pool strategy and baseline returns over each pool's eligible window [max(evaluation_start, first_seen_at), common_end] for the exact same cohort; portfolio realized return is descriptive.",
     ]
     thresholds = {
         "min_closed_trades": MIN_EVIDENCE_CLOSED_TRADES,
@@ -566,24 +912,43 @@ def viability_assessment(
         "baseline_available": bool(baseline.get("available")),
         "baseline_comparable": baseline_comparable,
         "baseline_method": baseline.get("method"),
+        "aligned_strategy_comparison_return_pct": (
+            round(strategy_aligned_return_pct, 6) if strategy_aligned_return_pct is not None else None
+        ),
         "baseline_comparison": {
             "status": comparison_status,
             "comparable": baseline_comparable,
             "reasons": comparison_reasons,
             "period": comparison.get("period"),
             "eligible_pool_ids": comparison.get("eligible_pool_ids"),
+            "eligible_pool_count": comparison.get("eligible_pool_count"),
             "included_pool_ids": comparison.get("included_pool_ids"),
             "excluded_pool_ids": comparison.get("excluded_pool_ids"),
+            "aligned_cohort_pool_ids": comparison.get("aligned_cohort_pool_ids"),
+            "aligned_cohort_pool_count": comparison.get("aligned_cohort_pool_count"),
+            "pool_eligible_windows": comparison.get("pool_eligible_windows"),
             "excluded_pools": comparison.get("excluded_pools", []),
+            "strategy_trade_exclusions": comparison.get("strategy_trade_exclusions", {}),
             "pool_set_matches": comparison.get("pool_set_matches"),
             "period_matches_report_window": comparison.get("period_matches_report_window"),
+            "eligible_windows_match_report_window": comparison.get("eligible_windows_match_report_window"),
+            "strategy_baseline_aligned": comparison.get("strategy_baseline_aligned"),
+            "aggregation": comparison.get("aggregation"),
             "cost_assumption": comparison.get("cost_assumption") or baseline.get("cost_assumption"),
-            "strategy_net_return_pct": round(realized_return_pct, 6) if realized_return_pct is not None else None,
+            "strategy_net_return_pct": (
+                round(strategy_aligned_return_pct, 6) if strategy_aligned_return_pct is not None else None
+            ),
             "baseline_net_return_pct": round(baseline_return_pct, 6) if baseline_return_pct is not None else None,
+            "portfolio_realized_net_return_on_starting_balance_pct": (
+                round(realized_return_pct, 6) if realized_return_pct is not None else None
+            ),
             "excess_return_pct_points": excess_return_pct_points,
             "excess_return_measured": bool(baseline_comparable and excess_return_pct_points is not None),
+            "strategy_return_basis": "equal_weight_per_pool_net_realized_pnl_over_entry_notional_within_eligible_window",
+            "baseline_return_basis": "equal_weight_per_pool_close_mark_net_return_within_eligible_window",
             "note": (
-                "Excess-return classification uses the identical evaluation window and exact same pool set. "
+                "Excess-return classification is emitted only when the strategy and baseline use the exact same "
+                "eligible pool cohort and each pool's aligned window [max(evaluation_start, first_seen_at), common_end]. "
                 "When not comparable, no excess-return claim is made."
             ),
         },
@@ -662,7 +1027,12 @@ def build_evaluation_report(
     segments = split_window(window_start, window_end)
     segment_reports = build_segments(closed_trades, segments, starting_balance)
     baseline = baseline_override if baseline_override is not None else baseline_report(
-        discoveries, candles, config, window_end, window_start=window_start
+        discoveries,
+        candles,
+        config,
+        window_end,
+        window_start=window_start,
+        closed_trades=closed_trades,
     )
     baseline = _normalize_baseline_comparison(
         baseline, discoveries, window_start, window_end
@@ -735,7 +1105,7 @@ def build_evaluation_report(
         "limitations": [
             "Forward paper trading is not proof of future returns or real execution quality.",
             "Sample sizes below thresholds are reported as not enough evidence.",
-            "OHLCV close-mark baselines are retrospective, not executable and not point-in-time evidence; comparison requires the exact same evaluation window and pool set, otherwise it is not comparable.",
+            "OHLCV close-mark baselines are retrospective, not executable and not point-in-time evidence; comparison uses each pool's eligible window [max(evaluation start, first_seen_at), common end] and exact same cohort. Otherwise it is not comparable.",
             "Coverage is limited to pools the adapter actually discovered; missing critical fields fail closed to HOLD/REJECT.",
             "No threshold tuning is performed; the held-out final time segment is reported without re-tuning.",
             "No live-trading, wallet, private key, or exchange credential is used anywhere in this report.",

@@ -443,7 +443,7 @@ def test_baseline_uses_complete_observed_candles_after_local_discovery_only(conf
         candles,
         config,
         as_of,
-        window_start=T0 + timedelta(seconds=300),
+        window_start=T0,
     )
     assert baseline["available"] is True
     assert baseline["execution_quality"] == "close_mark_not_executable"
@@ -458,14 +458,18 @@ def test_baseline_uses_complete_observed_candles_after_local_discovery_only(conf
     assert comparison["included_pool_ids"] == ["solana:pool1", "solana:pool2"]
     assert comparison["excluded_pool_ids"] == ["solana:pool3"]
     assert comparison["period"] == {
-        "start": to_iso(T0 + timedelta(seconds=300)),
+        "start": to_iso(T0),
         "end": to_iso(as_of),
     }
+    assert comparison["pool_eligible_windows"]["solana:pool1"]["start"] == to_iso(T0)
+    assert comparison["pool_eligible_windows"]["solana:pool2"]["start"] == to_iso(T0)
     assert "MISSING_OR_INCOMPLETE_BASELINE_DATA_FOR_POOLS" in comparison["reasons"]
     assert comparison["cost_assumption"]["round_trip_fee_bps"] == 200.0
     assert comparison["cost_assumption"]["round_trip_slippage_bps"] == 150.0
     pools = {pool["pool_address"]: pool for pool in baseline["pools"]}
     cost = (2 * 100.0 + 2 * 75.0) / 10000.0
+    assert pools["pool1"]["pre_eligible_candles_excluded"] == 1
+    assert pools["pool1"]["opening_before_first_seen"] is False
     assert pools["pool1"]["gross_return_pct"] == pytest.approx(20.0)
     assert pools["pool1"]["net_return_pct"] == pytest.approx(((1.2 * (1 - cost)) - 1) * 100.0)
     assert pools["pool2"]["net_return_pct"] == pytest.approx(((0.9 * (1 - cost)) - 1) * 100.0)
@@ -554,16 +558,27 @@ def test_viability_requires_sample_and_out_of_sample_evidence_not_profit_claim(c
     assert any("not proof" in caveat.lower() for caveat in large["viability"]["caveats"])
 
 
-def _winning_trades(count=50, pnl=1.0):
+def _winning_trades(
+    count=50,
+    pnl=1.0,
+    *,
+    pool="pool1",
+    chain="solana",
+    entry_notional=6.0,
+    start_offset=0,
+):
     trades = []
     for index in range(count):
-        opened = T0 + timedelta(seconds=index * 2)
+        opened = T0 + timedelta(seconds=start_offset + index * 2)
         trades.append(
             {
                 "id": index + 1,
+                "chain": chain,
+                "pair_address": pool,
                 "opened_at": to_iso(opened),
                 "closed_at": to_iso(opened + timedelta(seconds=1)),
                 "realized_pnl_usd": pnl,
+                "entry_notional_usd": entry_notional,
             }
         )
     return trades
@@ -578,8 +593,8 @@ def test_comparable_same_window_same_pool_baseline_supports_excess_return_classi
         candles=[
             _candle(
                 "pool1",
-                candle_at=T0 - timedelta(seconds=10),
-                observed_at=T0,
+                candle_at=T0,
+                observed_at=T0 + timedelta(seconds=10),
                 close=1.0,
                 interval=10,
             ),
@@ -598,19 +613,37 @@ def test_comparable_same_window_same_pool_baseline_supports_excess_return_classi
     assert baseline["comparison"]["status"] == "COMPARABLE"
     assert baseline["comparison"]["pool_set_matches"] is True
     assert baseline["comparison"]["eligible_pool_ids"] == ["solana:pool1"]
+    assert baseline["comparison"]["eligible_pool_count"] == 1
     assert baseline["comparison"]["included_pool_ids"] == ["solana:pool1"]
+    assert baseline["comparison"]["aligned_cohort_pool_ids"] == ["solana:pool1"]
+    assert baseline["comparison"]["aligned_cohort_pool_count"] == 1
     assert baseline["comparison"]["excluded_pool_ids"] == []
     assert baseline["comparison"]["period"] == {
         "start": report["window"]["start"],
         "end": report["window"]["end"],
     }
     assert baseline["comparison"]["period_matches_report_window"] is True
+    assert baseline["comparison"]["eligible_windows_match_report_window"] is True
+    assert baseline["comparison"]["pool_eligible_windows"]["solana:pool1"] == {
+        "start": to_iso(T0),
+        "end": to_iso(T0 + timedelta(seconds=100)),
+        "basis": "max(configured_evaluation_start, first_seen_at)",
+    }
+    assert baseline["comparison"]["strategy_baseline_aligned"] is True
+    assert baseline["comparison"]["aggregation"]["method"] == "equal_weight_across_aligned_cohort"
+    assert baseline["comparison"]["strategy_equal_weight_net_return_pct"] == pytest.approx(50.0 / 300.0 * 100.0)
+    pool_entry = baseline["pools"][0]
+    assert pool_entry["eligible_start"] == to_iso(T0)
+    assert pool_entry["eligible_end"] == to_iso(T0 + timedelta(seconds=100))
+    assert pool_entry["strategy_net_return_pct"] == pytest.approx(50.0 / 300.0 * 100.0)
     assert baseline["point_in_time_evidence"] is False
     assert baseline["retrospective_close_mark"] is True
     viability = report["viability"]
     assert viability["baseline_comparable"] is True
     assert viability["baseline_comparison"]["excess_return_measured"] is True
     assert viability["baseline_comparison"]["excess_return_pct_points"] > 0
+    assert viability["baseline_comparison"]["strategy_net_return_pct"] == pytest.approx(50.0 / 300.0 * 100.0)
+    assert viability["aligned_strategy_comparison_return_pct"] == pytest.approx(50.0 / 300.0 * 100.0)
     assert viability["status"] == "positive_paper_evidence_but_not_proof"
     assert "STRATEGY_RETURN_EXCEEDS_COMPARABLE_BASELINE" in viability["reasons"]
 
@@ -624,8 +657,8 @@ def test_comparable_baseline_with_higher_return_yields_no_excess_return_classifi
         candles=[
             _candle(
                 "pool1",
-                candle_at=T0 - timedelta(seconds=10),
-                observed_at=T0,
+                candle_at=T0,
+                observed_at=T0 + timedelta(seconds=10),
                 close=1.0,
                 interval=10,
             ),
@@ -653,8 +686,8 @@ def test_mismatched_baseline_period_or_pool_set_cannot_yield_excess_return_class
         [
             _candle(
                 "pool1",
-                candle_at=T0 - timedelta(seconds=110),
-                observed_at=T0 - timedelta(seconds=100),
+                candle_at=T0,
+                observed_at=T0 + timedelta(seconds=10),
                 close=1.0,
                 interval=10,
             ),
@@ -669,6 +702,7 @@ def test_mismatched_baseline_period_or_pool_set_cannot_yield_excess_return_class
         config,
         T0 + timedelta(seconds=100),
         window_start=T0 - timedelta(seconds=100),
+        closed_trades=[],
     )
     assert mismatched_period["comparison"]["comparable"] is True
     period_report = _report(
@@ -696,8 +730,8 @@ def test_mismatched_baseline_period_or_pool_set_cannot_yield_excess_return_class
         candles=[
             _candle(
                 "pool1",
-                candle_at=T0 - timedelta(seconds=10),
-                observed_at=T0,
+                candle_at=T0,
+                observed_at=T0 + timedelta(seconds=10),
                 close=1.0,
                 interval=10,
             ),
@@ -721,3 +755,281 @@ def test_mismatched_baseline_period_or_pool_set_cannot_yield_excess_return_class
     assert pool_report["viability"]["baseline_comparable"] is False
     assert pool_report["viability"]["status"] == "positive_paper_evidence_but_baseline_not_comparable"
     assert pool_report["viability"]["baseline_comparison"]["excess_return_measured"] is False
+
+
+def test_pre_first_seen_prices_and_trades_never_affect_aligned_comparison(config):
+    first_seen = T0 + timedelta(seconds=300)
+    discovery = _discovery("pool1", first_seen=first_seen)
+    candles = [
+        # Starts before first_seen_at: must never be used as the baseline opening mark.
+        _candle(
+            "pool1",
+            candle_at=T0,
+            observed_at=first_seen,
+            close=100.0,
+            interval=300,
+        ),
+        _candle(
+            "pool1",
+            candle_at=first_seen,
+            observed_at=first_seen + timedelta(seconds=300),
+            close=1.0,
+            interval=300,
+        ),
+        _candle(
+            "pool1",
+            candle_at=first_seen + timedelta(seconds=300),
+            observed_at=first_seen + timedelta(seconds=600),
+            close=1.2,
+            interval=300,
+        ),
+    ]
+    trades = [
+        # Opened before the pool was discovered: excluded from the strategy side too.
+        {
+            "id": 1,
+            "chain": "solana",
+            "pair_address": "pool1",
+            "opened_at": to_iso(T0),
+            "closed_at": to_iso(T0 + timedelta(seconds=100)),
+            "realized_pnl_usd": 1000.0,
+            "entry_notional_usd": 1.0,
+        },
+        {
+            "id": 2,
+            "chain": "solana",
+            "pair_address": "pool1",
+            "opened_at": to_iso(first_seen),
+            "closed_at": to_iso(first_seen + timedelta(seconds=300)),
+            "realized_pnl_usd": 3.0,
+            "entry_notional_usd": 10.0,
+        },
+    ]
+    as_of = first_seen + timedelta(seconds=900)
+    baseline = baseline_report(
+        [discovery],
+        candles,
+        config,
+        as_of,
+        window_start=T0,
+        closed_trades=trades,
+    )
+    assert baseline["available"] is True
+    assert baseline["comparison"]["comparable"] is True
+    assert baseline["comparison"]["pool_eligible_windows"]["solana:pool1"]["start"] == to_iso(first_seen)
+    entry = baseline["pools"][0]
+    assert entry["eligible_start"] == to_iso(first_seen)
+    assert entry["eligible_end"] == to_iso(as_of)
+    assert entry["pre_eligible_candles_excluded"] == 1
+    assert entry["opening_candle_at"] == to_iso(first_seen)
+    assert entry["gross_return_pct"] == pytest.approx(20.0)
+    assert entry["strategy_closed_trade_count"] == 1
+    assert entry["strategy_net_return_pct"] == pytest.approx(30.0)
+    exclusions = baseline["comparison"]["strategy_trade_exclusions"]["trades_outside_eligible_window"]
+    assert [item["trade_id"] for item in exclusions] == [1]
+    assert exclusions[0]["eligible_start"] == to_iso(first_seen)
+
+    # The full report uses the pre-discovery trade to set the configured start,
+    # but neither side of the comparison may use any pre-first-seen price.
+    report = _report(
+        config,
+        discoveries=[discovery],
+        candles=candles,
+        closed_trades=trades,
+        generated_at=as_of,
+        equity_curve=[30.0, 31.0, 33.0],
+    )
+    assert report["window"]["start"] == to_iso(T0)
+    assert report["baseline"]["comparison"]["comparable"] is True
+    assert report["baseline"]["pools"][0]["eligible_start"] == to_iso(first_seen)
+    assert report["baseline"]["pools"][0]["gross_return_pct"] == pytest.approx(20.0)
+    assert report["baseline"]["pools"][0]["strategy_net_return_pct"] == pytest.approx(30.0)
+    assert report["baseline"]["comparison"]["strategy_equal_weight_net_return_pct"] == pytest.approx(30.0)
+    assert report["viability"]["baseline_comparison"]["excess_return_pct_points"] == pytest.approx(
+        30.0 - report["baseline"]["equal_weight_net_return_pct"]
+    )
+
+
+def test_eligible_window_boundary_at_first_seen_at_is_exact(config):
+    first_seen = T0 + timedelta(seconds=300)
+    discovery = _discovery("pool1", first_seen=first_seen)
+    candles = [
+        # Candle starts 1s before first_seen: excluded even though observed at first_seen.
+        _candle(
+            "pool1",
+            candle_at=first_seen - timedelta(seconds=1),
+            observed_at=first_seen,
+            close=50.0,
+            interval=10,
+        ),
+        # Candle starts at first_seen but was observed before availability: excluded.
+        _candle(
+            "pool1",
+            candle_at=first_seen,
+            observed_at=first_seen - timedelta(seconds=1),
+            close=60.0,
+            interval=10,
+        ),
+        # Exact boundary (candle start and observation both at first_seen): included.
+        _candle(
+            "pool1",
+            candle_at=first_seen,
+            observed_at=first_seen,
+            close=1.0,
+            interval=10,
+        ),
+        _candle(
+            "pool1",
+            candle_at=first_seen + timedelta(seconds=10),
+            observed_at=first_seen + timedelta(seconds=20),
+            close=1.2,
+            interval=10,
+        ),
+    ]
+    trades = [
+        {
+            "id": 1,
+            "chain": "solana",
+            "pair_address": "pool1",
+            "opened_at": to_iso(first_seen - timedelta(seconds=1)),
+            "closed_at": to_iso(first_seen + timedelta(seconds=5)),
+            "realized_pnl_usd": 500.0,
+            "entry_notional_usd": 1.0,
+        },
+        {
+            "id": 2,
+            "chain": "solana",
+            "pair_address": "pool1",
+            "opened_at": to_iso(first_seen),
+            "closed_at": to_iso(first_seen + timedelta(seconds=5)),
+            "realized_pnl_usd": 3.0,
+            "entry_notional_usd": 10.0,
+        },
+    ]
+    baseline = baseline_report(
+        [discovery],
+        candles,
+        config,
+        first_seen + timedelta(seconds=60),
+        window_start=T0,
+        closed_trades=trades,
+    )
+    assert baseline["comparison"]["comparable"] is True
+    entry = baseline["pools"][0]
+    assert entry["eligible_start"] == to_iso(first_seen)
+    assert entry["opening_candle_at"] == to_iso(first_seen)
+    assert entry["pre_eligible_candles_excluded"] == 2
+    assert entry["gross_return_pct"] == pytest.approx(20.0)
+    assert entry["strategy_closed_trade_count"] == 1
+    assert entry["strategy_net_return_pct"] == pytest.approx(30.0)
+
+
+def test_missing_or_invalid_first_seen_blocks_excess_return_claim(config):
+    missing = _discovery("pool2")
+    missing["first_seen_at"] = None
+    invalid = _discovery("pool3")
+    invalid["first_seen_at"] = "not-a-timestamp"
+    future = _discovery("pool4", first_seen=T0 + timedelta(seconds=500))
+    discoveries = [_discovery("pool1"), missing, invalid, future]
+    candles = [
+        _candle("pool1", candle_at=T0, observed_at=T0 + timedelta(seconds=10), close=1.0, interval=10),
+        _candle("pool1", candle_at=T0 + timedelta(seconds=40), observed_at=T0 + timedelta(seconds=50), close=1.01, interval=10),
+        # Valid candles for excluded pools must not sneak into per_pool baselines.
+        _candle("pool2", candle_at=T0, observed_at=T0 + timedelta(seconds=10), close=5.0, interval=10),
+        _candle("pool2", candle_at=T0 + timedelta(seconds=40), observed_at=T0 + timedelta(seconds=50), close=10.0, interval=10),
+        _candle("pool3", candle_at=T0, observed_at=T0 + timedelta(seconds=10), close=5.0, interval=10),
+        _candle("pool3", candle_at=T0 + timedelta(seconds=40), observed_at=T0 + timedelta(seconds=50), close=10.0, interval=10),
+    ]
+    report = _report(
+        config,
+        discoveries=discoveries,
+        candles=candles,
+        closed_trades=_winning_trades(),
+        generated_at=T0 + timedelta(seconds=100),
+        equity_curve=[30.0] + [30.0 + i for i in range(1, 51)],
+    )
+    baseline = report["baseline"]
+    comparison = baseline["comparison"]
+    assert baseline["available"] is True
+    assert comparison["comparable"] is False
+    assert comparison["status"] == "NOT_COMPARABLE"
+    assert comparison["eligible_pool_ids"] == [
+        "solana:pool1",
+        "solana:pool2",
+        "solana:pool3",
+        "solana:pool4",
+    ]
+    assert comparison["included_pool_ids"] == ["solana:pool1"]
+    assert comparison["excluded_pool_ids"] == [
+        "solana:pool2",
+        "solana:pool3",
+        "solana:pool4",
+    ]
+    assert comparison["eligible_pool_count"] == 4
+    assert comparison["aligned_cohort_pool_count"] == 1
+    skipped_by_pool = {item["pool_id"]: item["reason"] for item in baseline["skipped_pools"]}
+    assert skipped_by_pool["solana:pool2"] == "MISSING_OR_INVALID_FIRST_SEEN_AT"
+    assert skipped_by_pool["solana:pool3"] == "MISSING_OR_INVALID_FIRST_SEEN_AT"
+    assert skipped_by_pool["solana:pool4"] == "FIRST_SEEN_AFTER_EVALUATION_END"
+    assert set(comparison["pool_eligible_windows"]) == {"solana:pool1"}
+    assert "INCOMPLETE_ELIGIBLE_POOL_COHORT" in comparison["reasons"]
+    assert [pool["pool_address"] for pool in baseline["pools"]] == ["pool1"]
+    assert report["viability"]["baseline_comparable"] is False
+    assert report["viability"]["status"] == "positive_paper_evidence_but_baseline_not_comparable"
+    assert report["viability"]["baseline_comparison"]["excess_return_measured"] is False
+    assert report["viability"]["baseline_comparison"]["excess_return_pct_points"] is None
+
+
+def test_asymmetric_strategy_cohort_or_unassignable_trades_block_excess_claim(config):
+    candles = [
+        _candle("pool1", candle_at=T0, observed_at=T0 + timedelta(seconds=10), close=1.0, interval=10),
+        _candle("pool1", candle_at=T0 + timedelta(seconds=40), observed_at=T0 + timedelta(seconds=50), close=1.01, interval=10),
+    ]
+    outside_cohort = {
+        "id": 999,
+        "chain": "solana",
+        "pair_address": "pool2",
+        "opened_at": to_iso(T0),
+        "closed_at": to_iso(T0 + timedelta(seconds=1)),
+        "realized_pnl_usd": 100.0,
+        "entry_notional_usd": 10.0,
+    }
+    report = _report(
+        config,
+        candles=candles,
+        closed_trades=_winning_trades() + [outside_cohort],
+        generated_at=T0 + timedelta(seconds=100),
+        equity_curve=[30.0] + [30.0 + i for i in range(1, 51)],
+    )
+    comparison = report["baseline"]["comparison"]
+    assert comparison["pool_set_matches"] is True
+    assert comparison["comparable"] is False
+    assert "STRATEGY_TRADES_OUTSIDE_ELIGIBLE_COHORT" in comparison["reasons"]
+    assert comparison["strategy_trade_exclusions"]["trades_outside_cohort"][0]["trade_id"] == 999
+    assert report["viability"]["baseline_comparable"] is False
+    assert report["viability"]["status"] == "positive_paper_evidence_but_baseline_not_comparable"
+    assert report["viability"]["baseline_comparison"]["excess_return_measured"] is False
+
+    unassignable = {
+        "id": 1000,
+        "chain": None,
+        "pair_address": "pool1",
+        "opened_at": to_iso(T0),
+        "closed_at": to_iso(T0 + timedelta(seconds=1)),
+        "realized_pnl_usd": 1.0,
+        "entry_notional_usd": 10.0,
+    }
+    report2 = _report(
+        config,
+        candles=candles,
+        closed_trades=_winning_trades() + [unassignable],
+        generated_at=T0 + timedelta(seconds=100),
+        equity_curve=[30.0] + [30.0 + i for i in range(1, 51)],
+    )
+    comparison2 = report2["baseline"]["comparison"]
+    assert comparison2["comparable"] is False
+    assert "STRATEGY_TRADE_DATA_UNALIGNABLE" in comparison2["reasons"]
+    assert comparison2["strategy_trade_exclusions"]["invalid_or_unassignable_trades"][0]["trade_id"] == 1000
+    assert report2["viability"]["baseline_comparable"] is False
+    assert report2["viability"]["status"] == "positive_paper_evidence_but_baseline_not_comparable"
+    assert report2["viability"]["baseline_comparison"]["excess_return_measured"] is False
