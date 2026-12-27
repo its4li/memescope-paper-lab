@@ -138,3 +138,107 @@ def test_risk_engine_has_no_database_or_network_side_effects(config, snapshots):
     first = engine.assess(good, FIXED_NOW).serializable()
     second = engine.assess(good, FIXED_NOW).serializable()
     assert first == second
+
+
+def test_future_dated_field_cannot_be_used_by_an_earlier_decision(config, snapshots):
+    good = by_symbol(snapshots, "SYN-GOOD")
+    t0 = FIXED_NOW + timedelta(hours=1)
+    t1 = t0 + timedelta(minutes=1)
+    t2 = t1 + timedelta(minutes=1)
+    bar0 = make_bar(good, t0, 0.00100, 0.00101)
+    bar1 = make_bar(good, t1, 0.00101, 0.00102)
+    bar2 = make_bar(good, t2, 0.00102, 0.00103)
+    # Only the final bar's holder field is observed in the future relative to the earlier bars.
+    bar2.snapshot.fields["top10_holder_pct"].observed_at = t2 + timedelta(minutes=30)
+
+    with pytest.raises(ValueError, match="after the bar timestamp"):
+        BacktestEngine(config).run([bar0, bar1, bar2])
+
+
+def test_stale_snapshot_fails_closed_instead_of_using_old_data(config, snapshots):
+    good = by_symbol(snapshots, "SYN-GOOD")
+    bar = make_bar(good, FIXED_NOW, 0.00100, 0.00101)
+    for field in bar.snapshot.fields.values():
+        field.observed_at = FIXED_NOW - timedelta(seconds=config.app.stale_after_seconds + 60)
+
+    report = BacktestEngine(config).run([bar])
+    labels = {item["label"] for item in report["decisions"]}
+    assert labels == {"HOLD_INSUFFICIENT_DATA"}
+    assert report["trades"] == []
+    assert any(
+        "STALE" in reason
+        for decision in report["decisions"]
+        for reason in decision["reasons"]
+    )
+
+
+def test_mismatched_pair_identity_is_rejected_before_simulation(config, snapshots):
+    good = by_symbol(snapshots, "SYN-GOOD")
+    other = by_symbol(snapshots, "SYN-CONC")
+    bar = make_bar(good, FIXED_NOW, 0.00100, 0.00101)
+    mismatched = bar.model_copy(deep=True)
+    mismatched.snapshot.pair_address = other.pair_address
+
+    with pytest.raises(ValueError, match="identity"):
+        BacktestEngine(config).run([mismatched])
+
+
+def test_mismatched_chain_is_rejected_before_simulation(config, snapshots):
+    good = by_symbol(snapshots, "SYN-GOOD")
+    bar = make_bar(good, FIXED_NOW, 0.00100, 0.00101)
+    mismatched = bar.model_copy(deep=True)
+    mismatched.chain = "ethereum"
+
+    with pytest.raises(ValueError, match="identity"):
+        BacktestEngine(config).run([mismatched])
+
+
+def test_missing_bar_timestamp_is_rejected(config, snapshots):
+    good = by_symbol(snapshots, "SYN-GOOD")
+    bar = make_bar(good, FIXED_NOW, 0.00100, 0.00101)
+    payload = bar.model_dump()
+    payload["timestamp"] = None
+    with pytest.raises(ValueError):
+        HistoricalBar.model_validate(payload)
+
+
+def test_valid_boundary_observation_is_accepted(config, snapshots):
+    """An observation exactly at the bar time and exactly at the freshness limit is valid."""
+
+    good = by_symbol(snapshots, "SYN-GOOD")
+    stale_after = config.app.stale_after_seconds
+    bar = make_bar(good, FIXED_NOW, 0.00100, 0.00101)
+    for field in bar.snapshot.fields.values():
+        field.observed_at = FIXED_NOW - timedelta(seconds=stale_after)
+    bar.snapshot.observed_at = FIXED_NOW - timedelta(seconds=stale_after)
+
+    report = BacktestEngine(config).run([bar])
+    labels = [item["label"] for item in report["decisions"]]
+    assert labels == ["PAPER_BUY_CANDIDATE"]
+
+
+def test_execution_snapshot_never_rewrites_original_observation_times(config, snapshots):
+    good = by_symbol(snapshots, "SYN-GOOD")
+    bar = make_bar(good, FIXED_NOW, 0.00100, 0.00101)
+    earlier = FIXED_NOW - timedelta(seconds=45)
+    bar.snapshot.fields["top10_holder_pct"].observed_at = earlier
+
+    snapshot = BacktestEngine._execution_snapshot(
+        bar, bar.open, expected_price_observed_at=FIXED_NOW
+    )
+    assert snapshot.fields["top10_holder_pct"].observed_at == earlier
+    assert bar.snapshot.fields["top10_holder_pct"].observed_at == earlier
+    assert snapshot.fields["price_usd"].observed_at == FIXED_NOW
+    assert snapshot.fields["price_usd"].value == bar.open
+    assert snapshot.fields["liquidity_usd"].observed_at == bar.snapshot.fields["liquidity_usd"].observed_at
+
+
+def test_backtest_drawdown_uses_equity_marks_not_only_closed_trades(config):
+    report = BacktestEngine(config).run(build_demo_history(bars=120))
+    metrics = report["metrics"]
+    assert metrics["max_drawdown_source"] == "PORTFOLIO_EQUITY_AT_MARKS"
+    assert metrics["equity_mark_count"] > metrics["closed_trade_count"]
+    # The closed-trades-only figure stays available and separately named.
+    assert metrics["closed_trades_only_max_drawdown_usd"] is not None
+    assert metrics["max_drawdown_usd"] >= 0.0
+

@@ -29,10 +29,10 @@ def main() -> int:
     config.ensure_safe_mode()
     if config.app.bind_host not in {"127.0.0.1", "localhost", "::1"}:
         print(
-            "WARNING: binding beyond localhost was explicitly allowed by configuration. "
-            "Do not expose this paper-only app to an untrusted network.",
+            "Refusing to start: remote binding is disabled because this app has no authentication.",
             file=sys.stderr,
         )
+        return 2
 
     app = create_app(config)
     url = f"http://{config.app.bind_host}:{config.app.bind_port}/"

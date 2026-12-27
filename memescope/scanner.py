@@ -348,6 +348,51 @@ class Scanner:
                 snapshot_id = stored[0] if stored else None
                 decision = decisions_by_pair.get(pair_key)
                 assessment_id = assessment_ids.get(snapshot_id) if snapshot_id is not None else None
+                # Equity mark is taken BEFORE any exit decision, so the drawdown series
+                # reflects the mark the decision was made on.
+                view = self.paper.open_position_view(now, latest_price=None)
+                if snapshot is not None and view is not None:
+                    quote, liquidity, issue = self.paper.fresh_quote(
+                        snapshot, now,
+                        expected_chain=position["chain"],
+                        expected_token_address=position["token_address"],
+                        expected_pair_address=position["pair_address"],
+                    )
+                    if not issue and quote is not None and liquidity is not None:
+                        view = self.paper.open_position_view(
+                            now,
+                            latest_price=float(quote),
+                            latest_liquidity=float(liquidity),
+                            quote_observed_at=to_iso(snapshot.fields["price_usd"].observed_at),
+                        )
+                equity = self.paper.mark_equity(now, view)
+                if equity.get("available"):
+                    last_mark = self.db.fetchone(
+                        "SELECT mark_key, equity_usd FROM equity_marks ORDER BY id DESC LIMIT 1"
+                    )
+                    mark_key = view.get("mark_observed_at") or "FLAT"
+                    duplicate = (
+                        last_mark is not None
+                        and last_mark["mark_key"] == mark_key
+                        and abs(float(last_mark["equity_usd"]) - float(equity["equity_usd"])) < 1e-9
+                    )
+                    if not duplicate:
+                        with self.db.transaction(immediate=True) as conn:
+                            conn.execute(
+                                """
+                                INSERT INTO equity_marks(
+                                    marked_at, mark_key, cash_balance_usd, net_liquidation_value_usd,
+                                    estimated_exit_costs_usd, equity_usd, synthetic
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    to_iso(now), str(mark_key), float(equity["cash_balance_usd"]),
+                                    float(equity["net_liquidation_value_usd"]),
+                                    float(equity["estimated_exit_costs_usd"]),
+                                    float(equity["equity_usd"]),
+                                    1 if self.provider.synthetic else 0,
+                                ),
+                            )
                 result = self.paper.evaluate_open_position(
                     now=now, snapshot=snapshot, decision=decision,
                     assessment_id=assessment_id, snapshot_id=snapshot_id,

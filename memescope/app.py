@@ -139,6 +139,7 @@ def create_app(config: Config | None = None, *, start_background: bool | None = 
                 "Paper trading only. Real orders and wallets are not implemented.",
                 "Demo data is SYNTHETIC and is not market data.",
                 "Risk scores are rule outputs, not probabilities or safety guarantees.",
+                "Provider discovery is query-based pair search over returned results, not global coverage of all new pairs.",
             ],
         }
 
@@ -162,7 +163,7 @@ def create_app(config: Config | None = None, *, start_background: bool | None = 
     def api_assessments(request: Request, pair_address: str) -> dict:
         if not 32 <= len(pair_address) <= 44:
             raise HTTPException(status_code=400, detail="Invalid pair address")
-        return {"items": services(request).assessments_for_pair(pair_address)}
+        return {"items": services(request).assessments_for_pair(pair_address, limit=50)}
 
     @app.get("/api/journal")
     def api_journal(request: Request, limit: int = 200) -> dict:

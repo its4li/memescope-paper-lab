@@ -119,15 +119,26 @@ async function loadDashboard() {
   const posBody = el("position-body");
   if (pos && pos.position) {
     const p = pos.position;
+    const netPnl = pos.net_unrealized_pnl_usd;
+    const grossPnl = pos.gross_unrealized_pnl_usd;
+    const exitCosts = pos.estimated_exit_costs_usd;
+    const valuationNote = pos.valuation_status === "ESTIMATED"
+      ? "ارزش خالص با کسر کارمزد و لغزش تخمینی خروج محاسبه شده است."
+      : pos.valuation_status === "ESTIMATED_EXIT_BLOCKED_BY_LIQUIDITY"
+        ? "خروج در نقدشوندگی فعلی مسدود می‌شود؛ ارزش خالص فقط یک برآورد است."
+        : "بدون داده تازه، ارزش خالص UNKNOWN است و صفر در نظر گرفته نمی‌شود.";
     posBody.innerHTML = `
       <tr>
         <td>${esc(p.symbol)}</td>
         <td class="num">${fmt(p.quantity, 10)}</td>
         <td class="num">${fmt(p.entry_fill_price_usd, 10)}</td>
         <td class="num">${fmt(p.stop_loss_price_usd, 10)}</td>
-        <td class="num">${fmt(pos.unrealized_pnl_usd === null || pos.unrealized_pnl_usd === undefined ? "UNKNOWN" : pos.unrealized_pnl_usd, 4)}</td>
+        <td class="num">${netPnl === null || netPnl === undefined ? "UNKNOWN" : fmt(netPnl, 4)}
+          <div class="muted small">ناخالص: ${grossPnl === null || grossPnl === undefined ? "UNKNOWN" : fmt(grossPnl, 4)}</div>
+          <div class="muted small">هزینه خروج: ${exitCosts === null || exitCosts === undefined ? "UNKNOWN" : fmt(exitCosts, 4)}</div>
+        </td>
         <td>${fmtTime(p.opened_at)}</td>
-        <td class="muted small">ارزش لحظه‌ای فقط با داده تازه به‌روز می‌شود؛ بدون داده تازه UNKNOWN است.</td>
+        <td class="muted small">${valuationNote}</td>
       </tr>`;
   } else {
     posBody.innerHTML = '<tr><td colspan="7" class="muted">موقعیت بازی کاغذی باز نیست</td></tr>';
@@ -138,6 +149,17 @@ function percentOrUnknown(value, digits = 2) {
   if (value === null || value === undefined) return "UNKNOWN";
   const num = Number(value);
   return Number.isFinite(num) ? `${fmt(num * 100, digits)}%` : "UNKNOWN";
+}
+
+function drawdownSourceLabel(metrics) {
+  const source = metrics.max_drawdown_source;
+  if (source === "PORTFOLIO_EQUITY_AT_MARKS") {
+    return `بر پایه ${fmt(metrics.equity_mark_count, 0)} نقطه ارزش‌گذاری (موجودی نقد + ارزش خالص موقعیت باز)`;
+  }
+  if (source === "CLOSED_TRADES_ONLY") {
+    return "فقط معاملات بسته‌شده — افت درون معامله باز دیده نمی‌شود";
+  }
+  return "نامشخص";
 }
 
 function metricsHtml(metrics) {
@@ -155,8 +177,14 @@ function metricsHtml(metrics) {
     ["میانگین معامله بازنده (دلار)", metrics.average_loss_usd === null || metrics.average_loss_usd === undefined ? "UNKNOWN" : fmt(metrics.average_loss_usd, 4)],
     ["انتظار ریاضی هر معامله (دلار)", metrics.expectancy_per_closed_trade_usd === null || metrics.expectancy_per_closed_trade_usd === undefined ? "UNKNOWN" : fmt(metrics.expectancy_per_closed_trade_usd, 4)],
     ["ضریب سود", metrics.profit_factor === null || metrics.profit_factor === undefined ? `UNKNOWN${pfNote}` : fmt(metrics.profit_factor, 3)],
-    ["حداکثر افت سرمایه (دلار / درصد)", `${fmt(metrics.max_drawdown_usd, 4)} / ${fmt(metrics.max_drawdown_pct, 2)}%`],
-    ["سود/زیان باز محقق‌نشده (دلار)", metrics.open_unrealized_pnl_usd === null || metrics.open_unrealized_pnl_usd === undefined ? "UNKNOWN" : fmt(metrics.open_unrealized_pnl_usd, 4)],
+    [
+      "حداکثر افت سرمایه (دلار / درصد)",
+      `${fmt(metrics.max_drawdown_usd, 4)} / ${fmt(metrics.max_drawdown_pct, 2)}%` +
+        ` <span class="muted small">(${drawdownSourceLabel(metrics)})</span>`,
+    ],
+    ["سود/زیان باز ناخالص (دلار)", metrics.open_gross_unrealized_pnl_usd === null || metrics.open_gross_unrealized_pnl_usd === undefined ? "UNKNOWN" : fmt(metrics.open_gross_unrealized_pnl_usd, 4)],
+    ["برآورد کارمزد و لغزش خروج (دلار)", metrics.open_net_unrealized_pnl_usd === null || metrics.open_unrealized_pnl_usd === null || metrics.open_unrealized_pnl_usd === undefined ? "UNKNOWN" : fmt(Number(metrics.open_gross_unrealized_pnl_usd) - Number(metrics.open_net_unrealized_pnl_usd), 4)],
+    ["سود/زیان باز خالص پس از هزینه‌های خروج (دلار)", metrics.open_net_unrealized_pnl_usd === null || metrics.open_net_unrealized_pnl_usd === undefined ? "UNKNOWN" : fmt(metrics.open_net_unrealized_pnl_usd, 4)],
   ];
   return rows.map(([label, value]) => `<tr><td>${esc(label)}</td><td class="num">${value}</td></tr>`).join("");
 }

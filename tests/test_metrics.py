@@ -51,3 +51,52 @@ def test_no_losses_profit_factor_is_undefined_not_infinite():
     assert metrics["profit_factor_note"] == "undefined_no_losses"
     assert metrics["win_rate"] == pytest.approx(1.0)
     assert metrics["net_pnl_after_assumed_costs_usd"] == pytest.approx(3.0)
+
+
+def test_equity_curve_drawdown_captures_open_position_decline_before_close():
+    """A position that drops while open creates drawdown although no trade has closed yet."""
+
+    metrics = compute_metrics(
+        [],
+        starting_balance_usd=30.0,
+        equity_curve=[30.0, 30.0, 29.6, 28.9, 29.4, 30.2],
+    )
+    assert metrics["max_drawdown_source"] == "PORTFOLIO_EQUITY_AT_MARKS"
+    assert metrics["equity_mark_count"] == 6
+    assert metrics["max_drawdown_usd"] == pytest.approx(1.1)
+    assert metrics["max_drawdown_pct"] == pytest.approx(1.1 / 30.0 * 100.0)
+    # No closed trades: drawdown-by-closed-trades stays zero and is reported separately.
+    assert metrics["closed_trades_only_max_drawdown_usd"] == 0.0
+    assert metrics["closed_trade_count"] == 0
+
+
+def test_closed_trade_drawdown_is_reported_separately_from_equity_drawdown():
+    metrics = compute_metrics(
+        [trade(-2.0), trade(1.0)],
+        starting_balance_usd=30.0,
+        equity_curve=[30.0, 28.0, 29.0],
+    )
+    assert metrics["max_drawdown_source"] == "PORTFOLIO_EQUITY_AT_MARKS"
+    assert metrics["max_drawdown_usd"] == pytest.approx(2.0)
+    assert metrics["closed_trades_only_max_drawdown_usd"] == pytest.approx(2.0)
+
+
+def test_empty_equity_series_falls_back_to_closed_trades_and_says_so():
+    metrics = compute_metrics([trade(3.0), trade(-1.0), trade(-1.0)], starting_balance_usd=30.0)
+    assert metrics["max_drawdown_source"] == "CLOSED_TRADES_ONLY"
+    assert metrics["equity_mark_count"] == 0
+    assert metrics["max_drawdown_usd"] == pytest.approx(2.0)
+    assert metrics["closed_trades_only_max_drawdown_usd"] == pytest.approx(2.0)
+
+
+def test_realized_pnl_is_not_double_counted_in_equity_drawdown():
+    """The equity curve is cash-based, so adding realized PnL again would inflate the peak."""
+
+    metrics = compute_metrics(
+        [trade(1.0)],
+        starting_balance_usd=30.0,
+        equity_curve=[30.0, 31.0, 30.5],
+    )
+    assert metrics["max_drawdown_usd"] == pytest.approx(0.5)
+    assert metrics["max_drawdown_pct"] == pytest.approx(0.5 / 31.0 * 100.0)
+

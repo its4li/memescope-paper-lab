@@ -8,9 +8,17 @@ def compute_metrics(
     *,
     starting_balance_usd: float,
     open_unrealized_pnl_usd: float | None = None,
+    open_net_unrealized_pnl_usd: float | None = None,
+    open_gross_unrealized_pnl_usd: float | None = None,
+    equity_curve: list[float] | None = None,
     label: str = "PAPER_FORWARD",
 ) -> dict[str, Any]:
-    """Descriptive paper metrics. Never a prediction or recommendation."""
+    """Descriptive paper metrics. Never a prediction or recommendation.
+
+    Drawdown comes from a portfolio equity series when one is supplied (cash plus
+    marked open positions, net of estimated exit costs); otherwise the fallback is
+    the realized-only curve of closed trades, reported separately and labelled.
+    """
 
     realized = [float(trade.get("realized_pnl_usd") or 0.0) for trade in closed_trades]
     count = len(realized)
@@ -20,17 +28,37 @@ def compute_metrics(
     gross_profit = sum(wins)
     gross_loss = abs(sum(losses))
     net_pnl = sum(realized)
-    equity = float(starting_balance_usd)
-    peak = equity
-    max_drawdown_usd = 0.0
-    max_drawdown_pct = 0.0
+
+    closed_equity = float(starting_balance_usd)
+    closed_peak = closed_equity
+    closed_dd_usd = 0.0
+    closed_dd_pct = 0.0
     for value in realized:
-        equity += value
-        peak = max(peak, equity)
-        drawdown = peak - equity
-        drawdown_pct = (drawdown / peak * 100) if peak > 0 else 0.0
-        max_drawdown_usd = max(max_drawdown_usd, drawdown)
-        max_drawdown_pct = max(max_drawdown_pct, drawdown_pct)
+        closed_equity += value
+        closed_peak = max(closed_peak, closed_equity)
+        drawdown = closed_peak - closed_equity
+        drawdown_pct = (drawdown / closed_peak * 100) if closed_peak > 0 else 0.0
+        closed_dd_usd = max(closed_dd_usd, drawdown)
+        closed_dd_pct = max(closed_dd_pct, drawdown_pct)
+
+    series = [float(value) for value in (equity_curve or []) if value is not None]
+    if series:
+        equity_peak = series[0]
+        eq_dd_usd = 0.0
+        eq_dd_pct = 0.0
+        for value in series:
+            equity_peak = max(equity_peak, value)
+            drawdown = equity_peak - value
+            drawdown_pct = (drawdown / equity_peak * 100) if equity_peak > 0 else 0.0
+            eq_dd_usd = max(eq_dd_usd, drawdown)
+            eq_dd_pct = max(eq_dd_pct, drawdown_pct)
+        drawdown_source = "PORTFOLIO_EQUITY_AT_MARKS"
+        max_drawdown_usd, max_drawdown_pct = eq_dd_usd, eq_dd_pct
+        mark_count = len(series)
+    else:
+        drawdown_source = "CLOSED_TRADES_ONLY"
+        max_drawdown_usd, max_drawdown_pct = closed_dd_usd, closed_dd_pct
+        mark_count = 0
 
     profit_factor: float | None
     if gross_loss > 0:
@@ -61,7 +89,13 @@ def compute_metrics(
         ),
         "max_drawdown_usd": round(max_drawdown_usd, 8),
         "max_drawdown_pct": round(max_drawdown_pct, 6),
+        "max_drawdown_source": drawdown_source,
+        "equity_mark_count": mark_count,
+        "closed_trades_only_max_drawdown_usd": round(closed_dd_usd, 8),
+        "closed_trades_only_max_drawdown_pct": round(closed_dd_pct, 6),
         "open_unrealized_pnl_usd": open_unrealized_pnl_usd,
+        "open_gross_unrealized_pnl_usd": open_gross_unrealized_pnl_usd,
+        "open_net_unrealized_pnl_usd": open_net_unrealized_pnl_usd,
         "sample_warning": (
             "Small sample: descriptive only, not statistically reliable."
             if count < 30 else
@@ -69,6 +103,7 @@ def compute_metrics(
         ),
         "assumptions_note": (
             "Net PnL includes simulated fees, slippage, and latency assumptions. "
-            "It excludes taxes, priority fees, failed transaction costs, MEV, and market impact beyond the model."
+            "Open-position net values deduct estimated exit fee and slippage from the same model. "
+            "Metrics exclude taxes, priority fees, failed transaction costs, MEV, and market impact beyond the model."
         ),
     }

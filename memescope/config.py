@@ -8,6 +8,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 KNOWN_RISK_FIELDS = {
     "price_usd",
     "liquidity_usd",
@@ -47,8 +48,11 @@ class AppConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_binding(self) -> "AppConfig":
-        if self.bind_host not in {"127.0.0.1", "localhost", "::1"} and not self.allow_remote_bind:
-            raise ValueError("Non-loopback binding requires explicit allow_remote_bind=true")
+        if self.bind_host not in LOOPBACK_HOSTS or self.allow_remote_bind:
+            raise ValueError(
+                "Remote binding is refused: this app has no authentication and is paper-only. "
+                f"Non-loopback hosts and allow_remote_bind=true are both disabled; use {sorted(LOOPBACK_HOSTS)}."
+            )
         return self
 
 
@@ -209,8 +213,15 @@ class Config(BaseModel):
     def ensure_safe_mode(self) -> None:
         if self.app.paper_trading_only is not True:
             raise ValueError("Paper-only mode cannot be disabled")
-        if self.app.bind_host not in {"127.0.0.1", "localhost", "::1"} and not self.app.allow_remote_bind:
-            raise ValueError("Non-loopback binding requires allow_remote_bind=true")
+        if self.app.bind_host not in LOOPBACK_HOSTS:
+            raise ValueError(
+                "Remote binding is refused: this app has no authentication and is paper-only. "
+                "Bind to localhost only."
+            )
+        if self.app.allow_remote_bind:
+            raise ValueError(
+                "allow_remote_bind=true is refused: no authenticated access control exists in this MVP."
+            )
         if self.llm.enabled is not False:
             raise ValueError("LLM adapter is disabled in this MVP")
         if self.data_mode == "dexscreener" and not self.dexscreener.enabled:

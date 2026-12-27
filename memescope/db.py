@@ -210,6 +210,22 @@ MIGRATIONS: list[tuple[int, str]] = [
         );
         """,
     ),
+    (
+        2,
+        """
+        CREATE TABLE IF NOT EXISTS equity_marks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            marked_at TEXT NOT NULL,
+            mark_key TEXT NOT NULL,
+            cash_balance_usd REAL NOT NULL,
+            net_liquidation_value_usd REAL NOT NULL,
+            estimated_exit_costs_usd REAL NOT NULL,
+            equity_usd REAL NOT NULL,
+            synthetic INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_equity_marks_time ON equity_marks(marked_at, id);
+        """,
+    ),
 ]
 
 

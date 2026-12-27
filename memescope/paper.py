@@ -146,6 +146,31 @@ class PaperEngine:
             )
             if abs(component_costs - total_cost) > Decimal("0.000005"):
                 errors.append(f"TRADE_COST_COMPONENT_MISMATCH_{trade['id']}")
+            expected_realized = money(
+                dec(trade["exit_gross_usd"]) - dec(trade["exit_fee_usd"])
+                - dec(trade["entry_notional_usd"]) - dec(trade["entry_fee_usd"])
+            )
+            if abs(expected_realized - realized) > TOLERANCE:
+                errors.append(f"TRADE_CASH_IDENTITY_MISMATCH_{trade['id']}")
+
+        open_rows = self.db.fetchall("SELECT * FROM positions WHERE status = 'OPEN'")
+        open_basis = Decimal("0")
+        for position in open_rows:
+            trade = self.db.fetchone("SELECT * FROM trades WHERE id = ?", (position["trade_id"],))
+            if trade is None:
+                errors.append(f"OPEN_POSITION_WITHOUT_TRADE_{position['id']}")
+                continue
+            if trade["status"] != "OPEN":
+                errors.append(f"OPEN_POSITION_TRADE_STATUS_MISMATCH_{position['id']}")
+            if abs(dec(position["quantity"]) - dec(trade["quantity"])) > TOLERANCE:
+                errors.append(f"POSITION_QUANTITY_MISMATCH_{position['id']}")
+            expected_basis = money(dec(trade["entry_notional_usd"]) + dec(trade["entry_fee_usd"]))
+            if abs(dec(position["cost_basis_usd"]) - expected_basis) > TOLERANCE:
+                errors.append(f"POSITION_COST_BASIS_MISMATCH_{position['id']}")
+            open_basis += money(position["cost_basis_usd"])
+        expected_cash = money(dec(portfolio["starting_balance_usd"]) + trade_realized - open_basis)
+        if abs(expected_cash - cash) > TOLERANCE:
+            errors.append("CASH_DOES_NOT_RECONCILE_TO_TRADES")
 
         return {
             "ok": not errors,
@@ -186,9 +211,54 @@ class PaperEngine:
         cap = dec(self.cfg.max_slippage_pct) * Decimal("100")
         return min(total, cap)
 
-    def _entry_quote(self, snapshot: TokenSnapshot, now: datetime) -> tuple[Decimal | None, Decimal | None, str | None]:
-        ok_p, issue_p = snapshot.field_is_usable("price_usd", now, self.stale_after)
-        ok_l, issue_l = snapshot.field_is_usable("liquidity_usd", now, self.stale_after)
+    def fresh_quote(
+        self,
+        snapshot: TokenSnapshot,
+        now: datetime,
+        *,
+        expected_chain: str | None = None,
+        expected_token_address: str | None = None,
+        expected_pair_address: str | None = None,
+    ) -> tuple[Decimal | None, Decimal | None, str | None]:
+        """Public wrapper: a quote IS usable only when fresh, verified, and for the right pair."""
+
+        return self._entry_quote(
+            snapshot, now,
+            expected_chain=expected_chain,
+            expected_token_address=expected_token_address,
+            expected_pair_address=expected_pair_address,
+        )
+
+    def _entry_quote(
+        self,
+        snapshot: TokenSnapshot,
+        now: datetime,
+        *,
+        expected_chain: str | None = None,
+        expected_token_address: str | None = None,
+        expected_pair_address: str | None = None,
+    ) -> tuple[Decimal | None, Decimal | None, str | None]:
+        """Freshness + identity checked quote and liquidity. Any doubt returns an issue code."""
+
+        expected_chain = expected_chain or snapshot.chain
+        expected_token_address = expected_token_address or snapshot.token_address
+        expected_pair_address = expected_pair_address or snapshot.pair_address
+        if snapshot.chain != expected_chain:
+            return None, None, "CHAIN_MISMATCH"
+        if snapshot.token_address != expected_token_address:
+            return None, None, "TOKEN_MISMATCH"
+        if snapshot.pair_address != expected_pair_address:
+            return None, None, "PAIR_MISMATCH"
+        ok_p, issue_p = snapshot.field_is_usable(
+            "price_usd", now, self.stale_after,
+            expected_chain=expected_chain, expected_token_address=expected_token_address,
+            expected_pair_address=expected_pair_address,
+        )
+        ok_l, issue_l = snapshot.field_is_usable(
+            "liquidity_usd", now, self.stale_after,
+            expected_chain=expected_chain, expected_token_address=expected_token_address,
+            expected_pair_address=expected_pair_address,
+        )
         if not ok_p:
             return None, None, f"PRICE_{issue_p or 'UNKNOWN'}"
         if not ok_l:
@@ -203,6 +273,37 @@ class PaperEngine:
         if not liquidity.is_finite() or liquidity <= 0:
             return None, None, "LIQUIDITY_INVALID"
         return quote, liquidity, None
+
+    def _exit_estimate(
+        self,
+        quote: Decimal,
+        liquidity: Decimal,
+        position_qty: Decimal,
+    ) -> dict[str, Any]:
+        """Single deterministic exit-cost model shared by close_position and open-position marks."""
+
+        exit_notional = quantity(position_qty * quote)
+        max_exit_notional = money(liquidity * dec(self.cfg.max_position_pct_of_liquidity) / Decimal("100"))
+        liquidity_blocked = exit_notional > max_exit_notional + TOLERANCE
+        slip_bps = self._slippage_bps(exit_notional, liquidity)
+        effective = price(quote * (Decimal("1") - slip_bps / Decimal("10000")))
+        gross = money(position_qty * effective)
+        fee_rate = dec(self.cfg.taker_fee_bps) / Decimal("10000")
+        fee = money(gross * fee_rate)
+        net = money(gross - fee)
+        slippage_usd = money(position_qty * (quote - effective))
+        return {
+            "exit_notional_usd": exit_notional,
+            "max_exit_notional_usd": max_exit_notional,
+            "liquidity_blocked": liquidity_blocked,
+            "slippage_bps": slip_bps,
+            "effective_price": effective,
+            "gross_proceeds_usd": gross,
+            "fee_usd": fee,
+            "net_proceeds_usd": net,
+            "slippage_usd": slippage_usd,
+            "estimated_exit_costs_usd": money(fee + slippage_usd),
+        }
 
     # ---- order journal helpers ----------------------------------------
 
@@ -286,6 +387,9 @@ class PaperEngine:
         reason: str,
         assessment_id: int | None = None,
         snapshot_id: int | None = None,
+        expected_chain: str | None = None,
+        expected_token_address: str | None = None,
+        expected_pair_address: str | None = None,
     ) -> ExecutionResult:
         now = ensure_utc(now)
         self.ensure_portfolio(now)
@@ -338,6 +442,25 @@ class PaperEngine:
         if requested <= 0:
             return reject("INVALID_ORDER_NOTIONAL")
 
+        # Deterministic validation order: portfolio state first, then quote identity/freshness,
+        # then cooldown, cash, configured position cap, observed liquidity, simulated failure.
+        # Any rejection writes only a REJECTED order row and never touches cash or positions.
+        if self.get_open_position() is not None:
+            return reject("MAX_OPEN_POSITIONS_REACHED")
+
+        quote, liquidity, quote_issue = self._entry_quote(
+            snapshot, now,
+            expected_chain=expected_chain,
+            expected_token_address=expected_token_address,
+            expected_pair_address=expected_pair_address,
+        )
+        if quote_issue:
+            return reject("ENTRY_QUOTE_UNAVAILABLE", {"detail": quote_issue})
+
+        cooldown, cooldown_reason = self._cooldown_active(now)
+        if cooldown:
+            return reject("COOLDOWN_ACTIVE", {"detail": cooldown_reason or ""})
+
         portfolio = self.get_portfolio()
         assert portfolio is not None
         cash = money(portfolio["cash_balance_usd"])
@@ -351,12 +474,6 @@ class PaperEngine:
                 {"requested_usd": float(requested), "max_order_usd": float(max_cash_order)},
             )
 
-        if self.get_open_position() is not None:
-            return reject("MAX_OPEN_POSITIONS_REACHED")
-
-        quote, liquidity, quote_issue = self._entry_quote(snapshot, now)
-        if quote_issue:
-            return reject("ENTRY_QUOTE_UNAVAILABLE", {"detail": quote_issue})
         assert quote is not None and liquidity is not None
         details["quote_price_usd"] = float(quote)
         details["liquidity_usd"] = float(liquidity)
@@ -367,10 +484,6 @@ class PaperEngine:
                 "ORDER_EXCEEDS_LIQUIDITY_LIMIT",
                 {"requested_usd": float(requested), "max_liquidity_order_usd": float(max_liq_order)},
             )
-
-        cooldown, cooldown_reason = self._cooldown_active(now)
-        if cooldown:
-            return reject("COOLDOWN_ACTIVE", {"detail": cooldown_reason or ""})
 
         failure_key = f"BUY:{chain}:{token}:{pair}:{requested}:{quote_observed}"
         if self._simulated_failure(self.cfg.buy_failure_probability, failure_key):
@@ -585,16 +698,16 @@ class PaperEngine:
 
         if snapshot is None:
             return blocked("EXIT_QUOTE_UNAVAILABLE", extra={"detail": "No observation for open position"})
-        if (
-            snapshot.chain != position["chain"]
-            or snapshot.token_address != position["token_address"]
-            or snapshot.pair_address != position["pair_address"]
-        ):
-            return blocked("EXIT_QUOTE_MISMATCH")
 
-        quote, liquidity, quote_issue = self._entry_quote(snapshot, now)
+        quote, liquidity, quote_issue = self._entry_quote(
+            snapshot, now,
+            expected_chain=position["chain"],
+            expected_token_address=position["token_address"],
+            expected_pair_address=position["pair_address"],
+        )
         if quote_issue:
-            return blocked("EXIT_QUOTE_UNAVAILABLE", quote, {"detail": quote_issue})
+            reason = "EXIT_QUOTE_MISMATCH" if quote_issue.endswith("_MISMATCH") else "EXIT_QUOTE_UNAVAILABLE"
+            return blocked(reason, quote, {"detail": quote_issue})
         assert quote is not None and liquidity is not None
         quote_observed = to_iso(snapshot.fields["price_usd"].observed_at)
 
@@ -602,24 +715,26 @@ class PaperEngine:
         if self._simulated_failure(self.cfg.sell_failure_probability, failure_key):
             return blocked("SIMULATED_SELL_FAILURE", quote)
 
-        exit_notional = quantity(position_qty * quote)
-        max_exit_notional = money(liquidity * dec(self.cfg.max_position_pct_of_liquidity) / Decimal("100"))
-        if exit_notional > max_exit_notional + TOLERANCE:
+        estimate = self._exit_estimate(quote, liquidity, position_qty)
+        if estimate["liquidity_blocked"]:
             return blocked(
                 "EXIT_EXCEEDS_LIQUIDITY_LIMIT",
                 quote,
-                {"exit_notional_usd": float(exit_notional), "max_exit_usd": float(max_exit_notional), "liquidity_usd": float(liquidity)},
+                {
+                    "exit_notional_usd": float(estimate["exit_notional_usd"]),
+                    "max_exit_usd": float(estimate["max_exit_notional_usd"]),
+                    "liquidity_usd": float(liquidity),
+                },
             )
 
-        slip_bps = self._slippage_bps(exit_notional, liquidity)
-        effective = price(quote * (Decimal("1") - slip_bps / Decimal("10000")))
+        slip_bps = estimate["slippage_bps"]
+        effective = estimate["effective_price"]
         if effective <= 0:
             return blocked("EXIT_PRICE_INVALID", quote)
-        gross = money(position_qty * effective)
-        fee_rate = dec(self.cfg.taker_fee_bps) / Decimal("10000")
-        fee = money(gross * fee_rate)
-        net = money(gross - fee)
-        slippage_usd = money(position_qty * (quote - effective))
+        gross = estimate["gross_proceeds_usd"]
+        fee = estimate["fee_usd"]
+        net = estimate["net_proceeds_usd"]
+        slippage_usd = estimate["slippage_usd"]
         cost_basis = money(position["cost_basis_usd"])
         realized = money(net - cost_basis)
         raw_pnl = money(position_qty * (quote - dec(position["entry_quote_price_usd"])))
@@ -742,9 +857,17 @@ class PaperEngine:
             or snapshot.token_address != position["token_address"]
             or snapshot.pair_address != position["pair_address"]
         ):
-            return self.close_position(now=now, exit_reason="QUOTE_UNAVAILABLE", snapshot=None)
+            return self.close_position(
+                now=now, exit_reason="QUOTE_UNAVAILABLE", snapshot=None,
+                assessment_id=assessment_id, snapshot_id=snapshot_id,
+            )
 
-        quote, _, issue = self._entry_quote(snapshot, now)
+        quote, _, issue = self._entry_quote(
+            snapshot, now,
+            expected_chain=position["chain"],
+            expected_token_address=position["token_address"],
+            expected_pair_address=position["pair_address"],
+        )
         if issue or quote is None:
             return self.close_position(
                 now=now, exit_reason="QUOTE_UNAVAILABLE", snapshot=snapshot,
@@ -839,22 +962,131 @@ class PaperEngine:
             entry["synthetic"] = bool(entry["synthetic"])
         return {"orders": orders, "trades": trades, "ledger": ledger, "reconciliation": self.reconcile()}
 
-    def open_position_view(self, now: datetime, latest_price: float | None = None) -> dict[str, Any] | None:
+    def open_position_view(
+        self,
+        now: datetime,
+        latest_price: float | None = None,
+        *,
+        latest_liquidity: float | None = None,
+        quote_observed_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Open paper position marked at a fresh quote.
+
+        Separates gross unrealized PnL from estimated exit costs (same fee/slippage
+        model as ``close_position``) and net liquidation PnL. If the exit cost
+        assumption or a required quote is unavailable, values stay ``None``
+        rather than silently zero.
+        """
+
         opened = self.get_open_position()
         if not opened:
             return None
         position = dict(opened["position"])
         trade = dict(opened["trade"]) if opened["trade"] else None
         position["synthetic"] = bool(position["synthetic"])
-        view: dict[str, Any] = {"position": position, "trade": trade}
-        if latest_price is not None and latest_price > 0:
-            market_value = dec(position["quantity"]) * dec(latest_price)
-            unrealized = money(market_value - dec(position["cost_basis_usd"]))
-            view["latest_price_usd"] = latest_price
-            view["unrealized_pnl_usd"] = float(unrealized)
-            view["unrealized_pnl_pct"] = float(unrealized / dec(position["cost_basis_usd"]) * Decimal("100"))
+        cost_basis = money(position["cost_basis_usd"])
+        view: dict[str, Any] = {
+            "position": position,
+            "trade": trade,
+            "mark_observed_at": quote_observed_at,
+            "latest_price_usd": None,
+            "latest_liquidity_usd": None,
+            "gross_market_value_usd": None,
+            "gross_unrealized_pnl_usd": None,
+            "gross_unrealized_pnl_pct": None,
+            "estimated_exit_fee_usd": None,
+            "estimated_exit_slippage_usd": None,
+            "estimated_exit_costs_usd": None,
+            "net_liquidation_value_usd": None,
+            "net_unrealized_pnl_usd": None,
+            "net_unrealized_pnl_pct": None,
+            "valuation_status": "UNAVAILABLE",
+            "valuation_reason": "NO_FRESH_QUOTE",
+            # Legacy field names kept for the existing UI: net-of-estimated-exit-costs.
+            "unrealized_pnl_usd": None,
+            "unrealized_pnl_pct": None,
+        }
+        if latest_price is None or latest_price <= 0 or not math.isfinite(float(latest_price)):
+            return view
+        quote = dec(latest_price)
+        qty = dec(position["quantity"])
+        gross_market = money(qty * quote)
+        gross_unrealized = money(gross_market - cost_basis)
+        view.update(
+            {
+                "latest_price_usd": float(quote),
+                "gross_market_value_usd": float(gross_market),
+                "gross_unrealized_pnl_usd": float(gross_unrealized),
+                "gross_unrealized_pnl_pct": float(gross_unrealized / cost_basis * Decimal("100")),
+            }
+        )
+        if latest_liquidity is None or latest_liquidity <= 0 or not math.isfinite(float(latest_liquidity)):
+            view["valuation_reason"] = "NO_FRESH_LIQUIDITY"
+            return view
+        estimate = self._exit_estimate(quote, dec(latest_liquidity), qty)
+        net_unrealized = money(estimate["net_proceeds_usd"] - cost_basis)
+        view.update(
+            {
+                "latest_liquidity_usd": float(dec(latest_liquidity)),
+                "estimated_exit_fee_usd": float(estimate["fee_usd"]),
+                "estimated_exit_slippage_usd": float(estimate["slippage_usd"]),
+                "estimated_exit_costs_usd": float(estimate["estimated_exit_costs_usd"]),
+                "net_liquidation_value_usd": float(estimate["net_proceeds_usd"]),
+                "net_unrealized_pnl_usd": float(net_unrealized),
+                "net_unrealized_pnl_pct": float(net_unrealized / cost_basis * Decimal("100")),
+                "unrealized_pnl_usd": float(net_unrealized),
+                "unrealized_pnl_pct": float(net_unrealized / cost_basis * Decimal("100")),
+                "valuation_status": "ESTIMATED",
+            }
+        )
+        if estimate["liquidity_blocked"]:
+            view["valuation_status"] = "ESTIMATED_EXIT_BLOCKED_BY_LIQUIDITY"
+            view["valuation_reason"] = "EXIT_EXCEEDS_LIQUIDITY_LIMIT"
         else:
-            view["latest_price_usd"] = None
-            view["unrealized_pnl_usd"] = None
-            view["unrealized_pnl_pct"] = None
+            view["valuation_reason"] = None
         return view
+
+    def mark_equity(self, now: datetime, mark: dict[str, Any] | None) -> dict[str, Any]:
+        """Portfolio equity = paper cash + net liquidation value of the open position.
+
+        Realized PnL is already reflected in cash and is never added a second time.
+        Missing/stale marks leave equity unavailable instead of guessing a price.
+        """
+
+        portfolio = self.get_portfolio()
+        if not portfolio:
+            return {"available": False, "reason": "PORTFOLIO_NOT_INITIALIZED"}
+        cash = money(portfolio["cash_balance_usd"])
+        if not self.get_open_position():
+            equity = cash
+            return {
+                "available": True,
+                "reason": None,
+                "marked_at": to_iso(now),
+                "cash_balance_usd": float(cash),
+                "net_liquidation_value_usd": 0.0,
+                "equity_usd": float(equity),
+                "estimated_exit_costs_usd": 0.0,
+            }
+        if not mark or mark.get("valuation_status") != "ESTIMATED":
+            return {
+                "available": False,
+                "reason": (mark or {}).get("valuation_reason") or "NO_FRESH_MARK",
+                "marked_at": to_iso(now),
+                "cash_balance_usd": float(cash),
+                "net_liquidation_value_usd": None,
+                "equity_usd": None,
+                "estimated_exit_costs_usd": None,
+            }
+        net_value = money(mark["net_liquidation_value_usd"])
+        equity = money(cash + net_value)
+        return {
+            "available": True,
+            "reason": None,
+            "marked_at": to_iso(now),
+            "cash_balance_usd": float(cash),
+            "net_liquidation_value_usd": float(net_value),
+            "equity_usd": float(equity),
+            "estimated_exit_costs_usd": float(mark["estimated_exit_costs_usd"]),
+        }
+

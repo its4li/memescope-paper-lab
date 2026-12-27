@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from decimal import Decimal
 
 import pytest
 
@@ -303,3 +304,224 @@ def test_deterministic_buy_failure_does_not_spend_cash(paper_db, snapshots, conf
     assert count(db, "trades") == 0
     assert count(db, "ledger") == 1
     assert engine.reconcile()["ok"] is True
+
+
+def test_open_position_view_separates_gross_and_net_of_exit_costs(paper_db, snapshots):
+    db, engine = paper_db
+    good = by_symbol(snapshots, "SYN-GOOD")
+    buy = engine.execute_buy(snapshot=good, now=FIXED_NOW, requested_notional_usd=6.0, reason="ENTRY")
+    assert buy.ok
+    position = engine.get_open_position()["position"]
+
+    profit_price = 0.00060
+    view = engine.open_position_view(FIXED_NOW, latest_price=profit_price, latest_liquidity=42000.0)
+    assert view["valuation_status"] == "ESTIMATED"
+    qty = position["quantity"]
+    gross_expected = round(qty * profit_price - position["cost_basis_usd"], 8)
+    assert view["gross_unrealized_pnl_usd"] == pytest.approx(gross_expected, abs=1e-6)
+    assert view["estimated_exit_costs_usd"] > 0
+    assert view["estimated_exit_fee_usd"] > 0
+    assert view["estimated_exit_slippage_usd"] > 0
+    # Net = gross market value minus estimated exit fee/slippage minus cost basis.
+    assert view["net_unrealized_pnl_usd"] == pytest.approx(
+        view["gross_market_value_usd"]
+        - view["estimated_exit_costs_usd"]
+        - position["cost_basis_usd"],
+        abs=1e-6,
+    )
+    assert view["net_unrealized_pnl_usd"] < view["gross_unrealized_pnl_usd"]
+    assert view["net_unrealized_pnl_usd"] == view["unrealized_pnl_usd"]
+    assert engine.reconcile()["ok"] is True
+
+
+def test_open_position_net_pnl_matches_actual_close_proceeds(paper_db, snapshots):
+    """The estimated net liquidation value must equal what closing at the same quote produces."""
+
+    db, engine = paper_db
+    good = by_symbol(snapshots, "SYN-GOOD")
+    buy = engine.execute_buy(snapshot=good, now=FIXED_NOW, requested_notional_usd=6.0, reason="ENTRY")
+    assert buy.ok
+
+    exit_time = FIXED_NOW + timedelta(minutes=2)
+    exit_snapshot = at(good, exit_time, price=0.00035)
+    view = engine.open_position_view(
+        exit_time, latest_price=0.00035, latest_liquidity=42000.0
+    )
+    sell = engine.close_position(now=exit_time, exit_reason="TEST_EXIT", snapshot=exit_snapshot)
+    assert sell.ok is True
+    trade = db.fetchone("SELECT * FROM trades WHERE id = ?", (buy.trade_id,))
+    assert view["net_unrealized_pnl_usd"] == pytest.approx(trade["realized_pnl_usd"], abs=1e-6)
+    assert view["net_liquidation_value_usd"] == pytest.approx(
+        trade["exit_gross_usd"] - trade["exit_fee_usd"], abs=1e-6
+    )
+    assert view["estimated_exit_costs_usd"] == pytest.approx(
+        trade["exit_fee_usd"] + trade["exit_slippage_usd"], abs=1e-5
+    )
+    assert engine.reconcile()["ok"] is True
+
+
+def test_losing_open_position_marks_net_negative_and_equity_drops(paper_db, snapshots):
+    db, engine = paper_db
+    good = by_symbol(snapshots, "SYN-GOOD")
+    assert engine.execute_buy(snapshot=good, now=FIXED_NOW, requested_notional_usd=6.0, reason="ENTRY").ok
+
+    crash = 0.00012
+    view = engine.open_position_view(FIXED_NOW, latest_price=crash, latest_liquidity=42000.0)
+    assert view["gross_unrealized_pnl_usd"] < 0
+    assert view["net_unrealized_pnl_usd"] < view["gross_unrealized_pnl_usd"]
+    equity = engine.mark_equity(FIXED_NOW, view)
+    assert equity["available"] is True
+    portfolio = engine.get_portfolio()
+    assert equity["equity_usd"] == pytest.approx(
+        portfolio["cash_balance_usd"] + view["net_liquidation_value_usd"], abs=1e-6
+    )
+    assert equity["equity_usd"] < portfolio["starting_balance_usd"]
+    # Realized PnL is zero and must not be added on top of cash again.
+    assert float(portfolio["realized_pnl_usd"]) == 0.0
+    assert engine.reconcile()["ok"] is True
+
+
+def test_missing_quote_or_liquidity_leaves_open_pnl_unavailable_not_zero(paper_db, snapshots):
+    db, engine = paper_db
+    good = by_symbol(snapshots, "SYN-GOOD")
+    assert engine.execute_buy(snapshot=good, now=FIXED_NOW, requested_notional_usd=6.0, reason="ENTRY").ok
+
+    no_quote = engine.open_position_view(FIXED_NOW, latest_price=None)
+    assert no_quote["net_unrealized_pnl_usd"] is None
+    assert no_quote["gross_unrealized_pnl_usd"] is None
+    assert no_quote["estimated_exit_costs_usd"] is None
+    assert no_quote["valuation_status"] == "UNAVAILABLE"
+    assert no_quote["valuation_reason"] == "NO_FRESH_QUOTE"
+
+    no_liquidity = engine.open_position_view(FIXED_NOW, latest_price=0.00060, latest_liquidity=None)
+    assert no_liquidity["gross_unrealized_pnl_usd"] is not None
+    assert no_liquidity["estimated_exit_costs_usd"] is None
+    assert no_liquidity["net_unrealized_pnl_usd"] is None
+    assert no_liquidity["valuation_reason"] == "NO_FRESH_LIQUIDITY"
+
+    equity = engine.mark_equity(FIXED_NOW, no_liquidity)
+    assert equity["available"] is False
+    assert equity["equity_usd"] is None
+    assert equity["reason"] == "NO_FRESH_LIQUIDITY"
+
+
+def test_rejected_orders_never_mutate_balance_positions_or_ledger(paper_db, snapshots):
+    """Deterministic validation order: open position first, then quote, cooldown, cash, caps."""
+
+    db, engine = paper_db
+    good = by_symbol(snapshots, "SYN-GOOD")
+    assert engine.execute_buy(snapshot=good, now=FIXED_NOW, requested_notional_usd=6.0, reason="FIRST").ok
+    cash_after = cash(db)
+    ledger_after = count(db, "ledger")
+    positions_after = count(db, "positions")
+    trades_after = count(db, "trades")
+
+    # Second order while a position is open: rejected on the position limit, not on cash.
+    second = engine.execute_buy(
+        snapshot=clone(good), now=FIXED_NOW + timedelta(seconds=1),
+        requested_notional_usd=6.0, reason="SECOND",
+    )
+    assert second.reason == "MAX_OPEN_POSITIONS_REACHED"
+    # Oversized request while a position is open: still the position limit, deterministic order.
+    oversized = engine.execute_buy(
+        snapshot=clone(good), now=FIXED_NOW + timedelta(seconds=1),
+        requested_notional_usd=31.0, reason="OVERSIZED",
+    )
+    assert oversized.reason == "MAX_OPEN_POSITIONS_REACHED"
+    assert cash(db) == cash_after
+    assert count(db, "ledger") == ledger_after
+    assert count(db, "positions") == positions_after
+    assert count(db, "trades") == trades_after
+    assert engine.reconcile()["ok"] is True
+
+
+def test_rejection_order_after_flat_is_quote_then_cooldown_then_cash_then_caps(paper_db, snapshots, config):
+    db, engine = paper_db
+    good = by_symbol(snapshots, "SYN-GOOD")
+
+    # 1) Invalid notional.
+    assert engine.execute_buy(
+        snapshot=good, now=FIXED_NOW, requested_notional_usd=0.0, reason="ZERO"
+    ).reason == "INVALID_ORDER_NOTIONAL"
+
+    # 2) Stale quote is rejected before any cash check.
+    stale = clone(good)
+    for field in stale.fields.values():
+        field.observed_at = FIXED_NOW - timedelta(seconds=config.app.stale_after_seconds + 120)
+    stale.fetched_at = FIXED_NOW
+    assert engine.execute_buy(
+        snapshot=stale, now=FIXED_NOW, requested_notional_usd=31.0, reason="STALE_QUOTE"
+    ).reason == "ENTRY_QUOTE_UNAVAILABLE"
+
+    # 3) Then cash, then configured position cap.
+    assert engine.execute_buy(
+        snapshot=good, now=FIXED_NOW, requested_notional_usd=31.0, reason="OVER_CASH"
+    ).reason == "INSUFFICIENT_PAPER_CASH"
+    assert engine.execute_buy(
+        snapshot=good, now=FIXED_NOW, requested_notional_usd=6.01, reason="OVER_CAP"
+    ).reason == "MAX_POSITION_CASH_LIMIT"
+    assert cash(db) == 30.0
+    assert count(db, "trades") == 0
+    assert engine.reconcile()["ok"] is True
+
+
+def test_rounding_boundaries_reconcile_exactly(paper_db, snapshots):
+    """Order/quantity/price precision is fixed by the engine's steps and must reconcile."""
+
+    from memescope.paper import MONEY_STEP, PRICE_STEP, QTY_STEP, money, price, quantity
+
+    db, engine = paper_db
+    good = by_symbol(snapshots, "SYN-GOOD")
+
+    # A notional that is not exactly representable must round to the money step, not drift.
+    result = engine.execute_buy(
+        snapshot=good, now=FIXED_NOW, requested_notional_usd=5.999999999,
+        reason="ROUNDING_BOUNDARY",
+    )
+    assert result.ok is True
+    order = db.fetchone("SELECT * FROM orders WHERE id = ?", (result.order_id,))
+    position = engine.get_open_position()["position"]
+    trade = db.fetchone("SELECT * FROM trades WHERE id = ?", (result.trade_id,))
+
+    assert money(order["filled_notional_usd"]).as_tuple().exponent == MONEY_STEP.as_tuple().exponent
+    assert price(order["effective_price_usd"]).as_tuple().exponent == PRICE_STEP.as_tuple().exponent
+    assert quantity(order["filled_quantity"]).as_tuple().exponent == QTY_STEP.as_tuple().exponent
+    far = order["filled_notional_usd"] * 10 ** 8
+    assert abs(far - round(far)) < 1e-6
+
+    # Position basis = filled notional + entry fee, both already at money precision.
+    assert money(position["cost_basis_usd"]) == money(
+        order["filled_notional_usd"] + order["fee_usd"]
+    )
+    # Quantity identity: filled notional = quantity * effective price within the price step.
+    implied = money(order["filled_quantity"] * order["effective_price_usd"])
+    assert abs(implied - money(order["filled_notional_usd"])) <= (
+        Decimal(QTY_STEP) * Decimal(order["effective_price_usd"])
+    ) + MONEY_STEP
+
+    exit_time = FIXED_NOW + timedelta(minutes=2)
+    sell = engine.close_position(
+        now=exit_time, exit_reason="ROUNDING_EXIT", snapshot=at(good, exit_time, price=0.0003571234)
+    )
+    assert sell.ok is True
+    closed = db.fetchone("SELECT * FROM trades WHERE id = ?", (result.trade_id,))
+    assert closed["exit_gross_usd"] == pytest.approx(
+        closed["exit_fee_usd"] + closed["realized_pnl_usd"]
+        + trade["entry_notional_usd"] + trade["entry_fee_usd"],
+        abs=1e-6,
+    )
+    assert engine.reconcile()["ok"] is True, engine.reconcile()["errors"]
+
+
+def test_exit_fee_and_slippage_come_from_the_same_model_as_the_simulator(paper_db, snapshots):
+    db, engine = paper_db
+    good = by_symbol(snapshots, "SYN-GOOD")
+    buy = engine.execute_buy(snapshot=good, now=FIXED_NOW, requested_notional_usd=6.0, reason="ENTRY")
+    assert buy.ok
+    position = engine.get_open_position()["position"]
+    quote = Decimal("0.00048")
+    estimate = engine._exit_estimate(quote, Decimal("42000"), Decimal(str(position["quantity"])))
+    assert estimate["fee_usd"] > 0
+    assert estimate["slippage_usd"] > 0
+    assert estimate["estimated_exit_costs_usd"] == estimate["fee_usd"] + estimate["slippage_usd"]
+    assert estimate["net_proceeds_usd"] == estimate["gross_proceeds_usd"] - estimate["fee_usd"]

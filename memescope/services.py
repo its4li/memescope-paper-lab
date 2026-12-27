@@ -97,7 +97,9 @@ class AppServices:
             item["snapshot"] = json_loads(payload_json, {})
         return item
 
-    def _latest_fresh_price(self, position: dict[str, Any] | None, now) -> float | None:
+    def _latest_mark(self, position: dict[str, Any] | None, now) -> dict[str, Any] | None:
+        """Latest observation for the open position, only if its price AND liquidity are fresh."""
+
         if not position:
             return None
         row = self.db.fetchone(
@@ -114,14 +116,73 @@ class AppServices:
             snapshot = TokenSnapshot.model_validate(json_loads(row["payload_json"], {}))
         except Exception:
             return None
-        usable, _ = snapshot.field_is_usable("price_usd", now, self.config.app.stale_after_seconds)
-        if not usable:
+        quote, liquidity, issue = self.paper.fresh_quote(
+            snapshot, now,
+            expected_chain=position["chain"],
+            expected_token_address=position["token_address"],
+            expected_pair_address=position["pair_address"],
+        )
+        if issue or quote is None or liquidity is None:
             return None
-        try:
-            value = float(snapshot.fields["price_usd"].value)
-        except (TypeError, ValueError):
-            return None
-        return value if value > 0 else None
+        return {
+            "price": float(quote),
+            "liquidity": float(liquidity),
+            "observed_at": to_iso(snapshot.fields["price_usd"].observed_at),
+        }
+
+    def _equity_curve(self) -> list[float]:
+        """Persisted portfolio-equity series at recorded marks, newest last.
+
+        Every point is cash + net liquidation value of the open position at that
+        mark, net of estimated exit costs. Points are only written when a fresh
+        mark exists, so gaps mean "no fresh quote", not "zero".
+        """
+
+        rows = self.db.fetchall(
+            "SELECT equity_usd FROM equity_marks WHERE equity_usd IS NOT NULL ORDER BY id ASC LIMIT 5000"
+        )
+        return [float(row["equity_usd"]) for row in rows]
+
+    def record_equity_mark(self, now, position_view: dict[str, Any] | None) -> dict[str, Any]:
+        """Persist one equity mark for the equity/drawdown series (append-only, de-duplicated).
+
+        The mark is identified by the observation time of the quote it was computed from
+        ("FLAT" when no position is open). Repeating the same mark does not add a row.
+        """
+
+        if position_view is None:
+            return {"recorded": False, "reason": "NO_OPEN_POSITION"}
+        equity = self.paper.mark_equity(now, position_view)
+        if not equity.get("available"):
+            return {"recorded": False, "reason": equity.get("reason") or "NO_FRESH_MARK"}
+        mark_key = position_view.get("mark_observed_at") or "FLAT"
+        last = self.db.fetchone(
+            "SELECT mark_key, equity_usd FROM equity_marks ORDER BY id DESC LIMIT 1"
+        )
+        if (
+            last is not None
+            and last["mark_key"] == mark_key
+            and abs(float(last["equity_usd"]) - float(equity["equity_usd"])) < 1e-9
+        ):
+            return {"recorded": False, "reason": "DUPLICATE_MARK"}
+        self.db.execute(
+            """
+            INSERT INTO equity_marks(
+                marked_at, mark_key, cash_balance_usd, net_liquidation_value_usd,
+                estimated_exit_costs_usd, equity_usd, synthetic
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                to_iso(now),
+                str(mark_key),
+                float(equity["cash_balance_usd"]),
+                float(equity["net_liquidation_value_usd"]),
+                float(equity["estimated_exit_costs_usd"]),
+                float(equity["equity_usd"]),
+                1 if self.provider.synthetic else 0,
+            ),
+        )
+        return {"recorded": True, "equity_usd": equity["equity_usd"]}
 
     def _decode_scan(self, row: Any) -> dict[str, Any]:
         item = dict(row)
@@ -136,21 +197,42 @@ class AppServices:
         portfolio = self.paper.get_portfolio()
         position_view = self.paper.open_position_view(now, latest_price=None)
         if position_view:
-            latest_price = self._latest_fresh_price(position_view["position"], now)
-            position_view = self.paper.open_position_view(now, latest_price=latest_price)
+            mark = self._latest_mark(position_view["position"], now)
+            if mark:
+                position_view = self.paper.open_position_view(
+                    now,
+                    latest_price=mark["price"],
+                    latest_liquidity=mark["liquidity"],
+                    quote_observed_at=mark["observed_at"],
+                )
+        self.record_equity_mark(now, position_view)
         trades = [dict(row) for row in self.db.fetchall(
             "SELECT * FROM trades WHERE status = 'CLOSED' ORDER BY id ASC LIMIT 5000"
         )]
+        starting_balance = float(
+            portfolio["starting_balance_usd"] if portfolio else self.config.paper.starting_balance_usd
+        )
+        marks = self._equity_curve()
+        equity_curve: list[float] = []
+        if marks or trades:
+            equity_curve = [starting_balance] + marks
+            if not position_view:
+                # Flat: cash already holds realized PnL, so it is the equity figure.
+                realized_total = sum(float(t.get("realized_pnl_usd") or 0.0) for t in trades)
+                equity_curve.append(starting_balance + realized_total)
         metrics = compute_metrics(
             trades,
-            starting_balance_usd=float(
-                portfolio["starting_balance_usd"]
-                if portfolio
-                else self.config.paper.starting_balance_usd
-            ),
+            starting_balance_usd=starting_balance,
             open_unrealized_pnl_usd=(
-                position_view["unrealized_pnl_usd"] if position_view else None
+                position_view["net_unrealized_pnl_usd"] if position_view else None
             ),
+            open_net_unrealized_pnl_usd=(
+                position_view["net_unrealized_pnl_usd"] if position_view else None
+            ),
+            open_gross_unrealized_pnl_usd=(
+                position_view["gross_unrealized_pnl_usd"] if position_view else None
+            ),
+            equity_curve=equity_curve,
             label="PAPER_FORWARD",
         )
         last_scan_row = self.db.fetchone("SELECT * FROM scans ORDER BY id DESC LIMIT 1")
@@ -185,6 +267,7 @@ class AppServices:
                 "metrics": metrics,
             },
             "open_position": position_view,
+            "equity": self.paper.mark_equity(now, position_view),
             "last_scan": last_scan,
             "provider_freshness": self.provider_freshness(),
             "recent_errors": recent_errors[:8],
@@ -254,10 +337,10 @@ class AppServices:
         )
         return [self._decode_assessment(row) for row in rows]
 
-    def assessments_for_pair(self, pair_address: str) -> list[dict[str, Any]]:
+    def assessments_for_pair(self, pair_address: str, limit: int = 50) -> list[dict[str, Any]]:
         rows = self.db.fetchall(
-            "SELECT * FROM assessments WHERE pair_address = ? ORDER BY id DESC LIMIT 50",
-            (pair_address,),
+            "SELECT * FROM assessments WHERE pair_address = ? ORDER BY id DESC LIMIT ?",
+            (pair_address, max(1, min(int(limit), 200))),
         )
         return [self._decode_assessment(row) for row in rows]
 

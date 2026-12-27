@@ -53,6 +53,9 @@ class FieldValue(BaseModel):
     synthetic: bool = False
     verified: bool = False
     note: str | None = Field(default=None, max_length=500)
+    chain: str | None = None
+    token_address: str | None = None
+    pair_address: str | None = None
 
     @field_validator("observed_at")
     @classmethod
@@ -103,7 +106,13 @@ class TokenSnapshot(BaseModel):
             if not re.fullmatch(r"[a-z0-9_]{1,64}", key):
                 raise ValueError(f"Invalid field name: {key!r}")
             if field.observed_at > self.fetched_at:
-                field.observed_at = self.fetched_at
+                raise ValueError(f"Field {key!r} observed_at is after snapshot fetched_at")
+            if field.chain is not None and field.chain != self.chain:
+                raise ValueError(f"Field {key!r} belongs to a different chain")
+            if field.token_address is not None and field.token_address != self.token_address:
+                raise ValueError(f"Field {key!r} belongs to a different token")
+            if field.pair_address is not None and field.pair_address != self.pair_address:
+                raise ValueError(f"Field {key!r} belongs to a different pair")
         return self
 
     @property
@@ -117,15 +126,39 @@ class TokenSnapshot(BaseModel):
         payload["fields"] = {key: value.serializable() for key, value in self.fields.items()}
         return payload
 
-    def field_is_usable(self, name: str, assessed_at: datetime, stale_after_seconds: int) -> tuple[bool, str | None]:
+    def field_is_usable(
+        self,
+        name: str,
+        assessed_at: datetime,
+        stale_after_seconds: int,
+        *,
+        expected_chain: str | None = None,
+        expected_token_address: str | None = None,
+        expected_pair_address: str | None = None,
+    ) -> tuple[bool, str | None]:
         field = self.fields.get(name)
         if field is None or field.value is None:
             return False, "MISSING"
         if not field.verified:
             return False, "UNVERIFIED"
-        age = (ensure_utc(assessed_at) - ensure_utc(field.observed_at)).total_seconds()
-        if age < -60:
+        if expected_chain is not None:
+            if self.chain != expected_chain or (field.chain is not None and field.chain != expected_chain):
+                return False, "CHAIN_MISMATCH"
+        if expected_pair_address is not None:
+            if self.pair_address != expected_pair_address or (
+                field.pair_address is not None and field.pair_address != expected_pair_address
+            ):
+                return False, "PAIR_MISMATCH"
+        if expected_token_address is not None:
+            if self.token_address != expected_token_address or (
+                field.token_address is not None and field.token_address != expected_token_address
+            ):
+                return False, "TOKEN_MISMATCH"
+        assessed = ensure_utc(assessed_at)
+        observed = ensure_utc(field.observed_at)
+        if observed > assessed:
             return False, "TIMESTAMP_IN_FUTURE"
+        age = (assessed - observed).total_seconds()
         if age > stale_after_seconds:
             return False, "STALE"
         return True, None
@@ -205,5 +238,17 @@ class HistoricalBar(BaseModel):
         if not self.synthetic:
             # Genuine archived history would require an explicit verified archive provider.
             raise ValueError("Only clearly labelled synthetic history is enabled in this MVP")
+        if (
+            self.snapshot.chain != self.chain
+            or self.snapshot.token_address != self.token_address
+            or self.snapshot.pair_address != self.pair_address
+        ):
+            raise ValueError("Bar identity does not match its snapshot pair")
+        if ensure_utc(self.snapshot.fetched_at) > ensure_utc(self.timestamp):
+            raise ValueError("Bar snapshot is observed after the bar timestamp")
         return self
+
+    @property
+    def pair_key(self) -> str:
+        return f"{self.chain}:{self.pair_address}"
 

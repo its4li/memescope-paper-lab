@@ -1,9 +1,12 @@
 # MemeScope Paper Lab
 
-Local-first, **paper-trading-only** lab for monitoring newly created Solana memecoin pairs and evaluating a
-deterministic, rule-based strategy. It never places, signs, or broadcasts a real trade or blockchain
+Local-first, **paper-trading-only** lab for scanning Solana memecoin pairs through a read-only provider and
+evaluating a deterministic, rule-based strategy. It never places, signs, or broadcasts a real trade or blockchain
 transaction, and it does not connect to a wallet, exchange account, swap router, custody provider, or
 private key.
+
+> **Discovery scope.** The optional live adapter performs query-based pair search over the results the
+> provider returns; it is not a global feed of every newly created Solana pair.
 
 > **SYNTHETIC DEMO DATA.** The default mode uses deterministic fixtures, not live market data. No result
 > from this tool is a forecast, a safety guarantee, or evidence that a strategy is profitable.
@@ -64,8 +67,9 @@ python -m memescope --no-browser --port 8010
 python -m memescope --host 127.0.0.1
 ```
 
-Binding to a non-loopback address is refused unless `app.allow_remote_bind: true` is set explicitly in the
-config file. Do not expose this app to a network.
+Remote binding is **refused**, not merely discouraged: any non-loopback `bind_host`, or `allow_remote_bind: true`,
+fails configuration validation and startup with a clear error, because this MVP has no authentication layer.
+There is no "allow it anyway" switch.
 
 If port 8000 is busy, pass `--port 8010` (or set `MEMESCOPE_PORT`).
 
@@ -151,6 +155,10 @@ Verified against the public DexScreener API reference at `https://docs.dexscreen
 
 - Calls only `GET /latest/dex/search?q=...` over HTTPS, with timeouts, no redirects, and a
   configurable request cap that also reserves a margin below the documented limit.
+- **Discovery scope is query-based pair search, not global discovery.** It scans only the pairs returned
+  for the configured `search_queries`; it does **not** enumerate every newly created Solana pair, and no
+  claim of complete or real-time new-pair coverage is made. A dedicated new-pairs feed would have to be
+  verified against the provider's documentation and implemented separately.
 - Maps only fields present in the documented response: price, liquidity, 24h volume, 24h buy/sell
   transaction counts, and pair creation time.
 - **Does not** receive mint/freeze authority, LP lock/burn verification, holder concentration, unique-wallet
@@ -214,15 +222,34 @@ accusation. Its reason code is visible in every breakdown.
 - Stop-loss: exists only in the simulator. Fast price gaps, thin liquidity, or unavailable quotes can make
   simulated exits differ from real execution.
 - Ledger: every balance change is an explicit row; reconciliation verifies ledger sum, cash balance,
-  per-trade PnL identity, cost components, and the one-position limit.
+  per-trade PnL identity and cash identity, cost components, open-position cost basis, and the
+  one-position limit. Cash must equal opening balance + realized PnL − open cost basis.
+- Open-position PnL is reported three ways: gross unrealized PnL, estimated exit costs (fee + slippage
+  from the same model the simulator uses), and net liquidation PnL. If a fresh quote or liquidity is
+  missing, the value is `UNKNOWN`/`None` rather than zero.
+- Order validation order is deterministic: invalid notional → open-position limit → quote
+  identity/freshness → cooldown → paper cash → configured position cap → observed liquidity cap →
+  simulated failure. A rejected order writes only a `REJECTED` order row and never changes cash,
+  positions, trades, or the ledger.
+- Rounding: notional and cash to 1e-8, prices to 1e-10, quantities to 1e-12, all `ROUND_HALF_UP`;
+  tests assert these exponents and that quantity × effective price reconciles to filled notional.
 
 ### Backtest assumptions
 
 - Only clearly labelled synthetic history is accepted in this MVP; unlabelled "real" history is rejected.
 - Duplicate timestamps per pair are rejected; bars are sorted strictly by timestamp.
+- Each bar's snapshot must match the bar's chain, pair, and token address, and no field may be observed
+  after the bar's timestamp — otherwise the backtest refuses the input with a validation error.
+- Every critical observation is re-checked at decision time; future-dated, stale, missing, or mismatched
+  data fails closed to `HOLD_INSUFFICIENT_DATA`/`REJECT` instead of scoring.
+- Observation timestamps are preserved: execution overlays only a synthetic execution price for the bar
+  being executed, it never rewrites the original observation time of other fields.
 - Decisions use that bar's close only; entries/exits happen at the next bar's open or a later intrabar
   stop/take-profit level, so future candles, future holder counts, or later metadata cannot affect an
   earlier trade (tested).
+- Drawdown comes from a portfolio-equity series (cash + net liquidation value of the open position,
+  net of estimated exit fee and slippage), not only from closed trades, so an intratrade decline is
+  counted. The closed-trades-only figure is reported separately as `closed_trades_only_max_drawdown_*`.
 - Survivorship/coverage limits: only the three fixture tokens exist; no inference about omitted tokens.
 
 ## Metrics
@@ -230,7 +257,9 @@ accusation. Its reason code is visible in every breakdown.
 Shown with sample size and assumptions: closed trade count, win rate, net PnL after assumed costs,
 average win/loss, expectancy, profit factor, and maximum drawdown. No-trade and no-loss cases return
 `UNKNOWN`/undefined rather than fabricated ratios. Metrics are descriptive statistics of a small simulated
-sample and are not ranked by win rate alone.
+sample and are not ranked by win rate alone. Maximum drawdown is computed from the portfolio-equity series
+(cash plus marked open positions net of estimated exit costs) and labelled with its source; a
+closed-trades-only drawdown is kept alongside it under `closed_trades_only_max_drawdown_*`.
 
 ## Security and reliability
 
@@ -267,5 +296,6 @@ sample and are not ranked by win rate alone.
 - The optional live read-only adapter intentionally cannot satisfy most critical security fields and will
   usually produce `HOLD_INSUFFICIENT_DATA`.
 - No real historical archive provider is implemented, so "backtest" means synthetic-history simulation.
+- Provider discovery is query-based pair search over returned results; it does not enumerate all new pairs.
 - No notifications/Telegram integration (kept out of scope; the scanner boundary is ready for
   notification-only adapters later).

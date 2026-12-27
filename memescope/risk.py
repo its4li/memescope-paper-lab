@@ -60,7 +60,7 @@ class RiskEngine:
         critical_issues: dict[str, str] = {}
 
         for field_name in self.scoring.critical_fields:
-            usable, issue = snapshot.field_is_usable(field_name, now, self.stale_after)
+            usable, issue = self._field_usable(snapshot, field_name, now)
             if not usable and issue:
                 critical_issues[field_name] = issue
 
@@ -130,6 +130,16 @@ class RiskEngine:
 
     # ---- field helpers -------------------------------------------------
 
+    def _field_usable(self, snapshot: TokenSnapshot, field_name: str, now: datetime) -> tuple[bool, str | None]:
+        return snapshot.field_is_usable(
+            field_name,
+            now,
+            self.stale_after,
+            expected_chain=snapshot.chain,
+            expected_token_address=snapshot.token_address,
+            expected_pair_address=snapshot.pair_address,
+        )
+
     def _read(
         self,
         snapshot: TokenSnapshot,
@@ -139,7 +149,7 @@ class RiskEngine:
         critical: bool,
         issues: dict[str, str],
     ) -> tuple[bool, Any, str | None]:
-        usable, issue = snapshot.field_is_usable(field_name, now, self.stale_after)
+        usable, issue = self._field_usable(snapshot, field_name, now)
         if not usable:
             if critical and issue:
                 issues.setdefault(field_name, issue)

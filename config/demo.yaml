@@ -6,8 +6,11 @@ data_mode: "demo"
 
 dexscreener:
   # Optional public, read-only market snapshots. Disabled by default.
-  # It supplies no authority, holder, or LP-lock evidence, so live mode
-  # normally resolves to HOLD / insufficient data.
+  # Discovery scope: this adapter performs query-based pair SEARCH
+  # (GET /latest/dex/search?q=...) and only scans the pairs returned for the
+  # configured queries. It is NOT a global feed of every newly created Solana
+  # pair. It also supplies no authority, holder, or LP-lock evidence, so live
+  # mode normally resolves to HOLD / insufficient data.
   enabled: false
   base_url: "https://api.dexscreener.com"
   timeout_seconds: 8

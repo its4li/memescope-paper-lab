@@ -147,3 +147,33 @@ def test_llm_cannot_trade_or_alter_limits(config):
 def test_paper_only_flag_is_literal(config):
     assert config.app.paper_trading_only is True
     assert config.ensure_safe_mode() is None
+
+
+def test_unauthenticated_remote_mode_cannot_be_constructed(config):
+    import pytest
+
+    from memescope.app import create_app
+    from memescope.config import Config
+
+    config.app.bind_host = "0.0.0.0"
+    config.app.allow_remote_bind = True
+    with pytest.raises(ValueError, match="Remote binding is refused"):
+        create_app(config, start_background=False)
+
+    payload = config.model_dump()
+    payload["app"]["bind_host"] = "0.0.0.0"
+    payload["app"]["allow_remote_bind"] = True
+    with pytest.raises(ValueError):
+        Config.model_validate(payload)
+
+
+def test_no_authentication_shim_was_added(config):
+    """Remote binding is refused outright; no homemade auth layer exists in the routes."""
+
+    app = create_app(config, start_background=False)
+    route_paths = [getattr(route, "path", "") for route in app.routes]
+    assert not any(
+        word in path.lower()
+        for path in route_paths
+        for word in ("login", "logout", "auth", "session", "bearer", "csrf")
+    )

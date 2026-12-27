@@ -26,14 +26,40 @@ def test_weights_must_sum_to_100():
         Config.model_validate(raw)
 
 
-def test_remote_bind_requires_explicit_opt_in():
+def test_remote_bind_is_refused_even_with_explicit_opt_in():
     raw = raw_config()
     raw["app"]["bind_host"] = "0.0.0.0"
     raw["app"]["allow_remote_bind"] = False
-    with pytest.raises(ValidationError, match="Non-loopback"):
+    with pytest.raises(ValidationError, match="Remote binding is refused"):
         Config.model_validate(raw)
+
     raw["app"]["allow_remote_bind"] = True
-    assert Config.model_validate(raw).app.bind_host == "0.0.0.0"
+    with pytest.raises(ValidationError, match="allow_remote_bind"):
+        Config.model_validate(raw)
+
+    raw["app"]["bind_host"] = "127.0.0.1"
+    with pytest.raises(ValidationError, match="allow_remote_bind"):
+        Config.model_validate(raw)
+
+
+def test_unauthenticated_remote_app_cannot_start(config):
+    from memescope.app import create_app
+
+    config.app.bind_host = "0.0.0.0"
+    config.app.allow_remote_bind = True
+    with pytest.raises(ValueError, match="Remote binding is refused"):
+        create_app(config, start_background=False)
+
+
+def test_env_cannot_widen_binding():
+    with pytest.raises(ValidationError):
+        load_config(
+            environ={
+                "MEMESCOPE_ENV": "test",
+                "MEMESCOPE_HOST": "0.0.0.0",
+                "MEMESCOPE_ALLOW_REMOTE_BIND": "true",
+            }
+        )
 
 
 def test_llm_cannot_be_enabled_in_mvp():
