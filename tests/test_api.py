@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+import json
+
+from fastapi.testclient import TestClient
+
+from memescope.app import create_app
+
+
+def test_dashboard_scan_backtest_and_exports_are_auditable(config):
+    app = create_app(config, start_background=False)
+    with TestClient(app) as client:
+        index = client.get("/")
+        assert index.status_code == 200
+        assert 'dir="rtl"' in index.text
+        assert "فقط معامله کاغذی" in index.text
+        assert "SYNTHETIC" in index.text
+        assert "default-src 'self'" in index.headers["content-security-policy"]
+        assert index.headers["x-content-type-options"] == "nosniff"
+        assert "access-control-allow-origin" not in index.headers
+
+        static = client.get("/static/app.js")
+        assert static.status_code == 200
+
+        health = client.get("/healthz")
+        assert health.json() == {"status": "ok", "mode": "paper-only"}
+
+        scan = client.post("/api/scans")
+        assert scan.status_code == 200
+        scan_data = scan.json()
+        assert scan_data["status"] == "COMPLETED"
+        assert scan_data["synthetic"] is True
+        assert scan_data["tokens_seen"] == 9
+        assert scan_data["held"] == 3
+        assert scan_data["rejected"] == 5
+
+        dashboard = client.get("/api/dashboard").json()
+        assert dashboard["paper_trading_only"] is True
+        assert dashboard["synthetic"] is True
+        assert dashboard["provider"]["synthetic"] is True
+        assert dashboard["open_position"] is not None
+        assert dashboard["open_position"]["position"]["symbol"] == "SYN-GOOD"
+        assert dashboard["paper"]["cash_balance_usd"] < 30.0
+        assert dashboard["reconciliation"]["ok"] is True
+        assert dashboard["last_scan"]["status"] == "COMPLETED"
+        assert dashboard["limits"]["min_score"] == 65.0
+        assert "unvalidated" in dashboard["limits"]["notes"].lower()
+
+        tokens = client.get("/api/tokens?limit=50").json()
+        assert tokens["count"] == 9
+        assert tokens["synthetic"] is True
+        labels = {item["label"] for item in tokens["items"]}
+        assert labels == {"PAPER_BUY_CANDIDATE", "HOLD_INSUFFICIENT_DATA", "REJECT"}
+        assert all(item["synthetic"] is True for item in tokens["items"])
+        sample = tokens["items"][0]
+        assert "snapshot" in sample
+        assert "fields" in sample["snapshot"]
+        assert all("source" in field and "synthetic" in field for field in sample["snapshot"]["fields"].values())
+        assert sample["breakdown"]
+
+        journal = client.get("/api/journal?limit=50").json()
+        assert journal["reconciliation"]["ok"] is True
+        assert any(order["side"] == "BUY" and order["status"] == "FILLED" for order in journal["orders"])
+        assert any(entry["entry_type"] == "OPENING_BALANCE" for entry in journal["ledger"])
+
+        backtest = client.post("/api/backtest")
+        assert backtest.status_code == 200
+        report = backtest.json()
+        assert report["synthetic"] is True
+        assert report["reconciled"] is True
+        assert report["metrics"]["sample_size"] == 3
+        latest = client.get("/api/backtest").json()["report"]
+        assert latest is not None
+        assert latest["mode"] == "SYNTHETIC_HISTORICAL_BACKTEST"
+
+        export = client.get("/api/export.json")
+        assert export.status_code == 200
+        payload = json.loads(export.text)
+        assert payload["paper_trading_only"] is True
+        assert payload["synthetic"] is True
+        assert payload["journal"]["reconciliation"]["ok"] is True
+        assert payload["backtest"]["metrics"]["sample_size"] == 3
+
+        trades_csv = client.get("/api/export.csv")
+        assert trades_csv.status_code == 200
+        assert "realized_pnl_usd" in trades_csv.text
+        assert "FORWARD_PAPER" in trades_csv.text
+        tokens_csv = client.get("/api/tokens.csv")
+        assert tokens_csv.status_code == 200
+        assert "SYN-GOOD" in tokens_csv.text
+        assert "missing_critical" in tokens_csv.text
+        ledger_csv = client.get("/api/ledger.csv")
+        assert "OPENING_BALANCE" in ledger_csv.text
+        assert "BUY_NOTIONAL" in ledger_csv.text
+
+
+def test_manual_paper_close_requires_confirmation_and_reconciles(config):
+    app = create_app(config, start_background=False)
+    with TestClient(app) as client:
+        assert client.post("/api/scans").json()["status"] == "COMPLETED"
+        wrong = client.post("/api/paper/close", json={"confirm": "YES"})
+        assert wrong.status_code == 400
+
+        closed = client.post("/api/paper/close", json={"confirm": "CLOSE PAPER POSITION"})
+        assert closed.status_code == 200
+        data = closed.json()
+        assert data["ok"] is True
+        assert data["status"] == "FILLED"
+        assert data["reason"] == "USER_PAPER_CLOSE"
+
+        dashboard = client.get("/api/dashboard").json()
+        assert dashboard["open_position"] is None
+        assert dashboard["reconciliation"]["ok"] is True
+        assert dashboard["paper"]["metrics"]["closed_trade_count"] == 1
+
+        second = client.post("/api/paper/close", json={"confirm": "CLOSE PAPER POSITION"})
+        assert second.status_code == 200
+        assert second.json()["reason"] == "NO_OPEN_PAPER_POSITION"
+
+
+def test_api_has_no_docs_or_live_order_endpoints(config):
+    app = create_app(config, start_background=False)
+    with TestClient(app) as client:
+        assert client.get("/docs").status_code == 404
+        assert client.get("/openapi.json").status_code == 404
+        assert client.post("/api/live/order", json={}).status_code == 404
+        assert client.post("/api/paper/order", json={}).status_code == 404
+        assert client.delete("/api/paper/close").status_code == 405
+
+        cfg = client.get("/api/config").json()
+        assert cfg["paper_trading_only"] is True
+        serialized = json.dumps(cfg).lower()
+        assert "private_key" not in serialized
+        assert "seed_phrase" not in serialized
+        assert "api_key" not in serialized

@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MemeScope Paper Lab — فقط شبیه‌سازی کاغذی</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header>
+    <h1>
+      MemeScope Paper Lab
+      <span class="badge paper">فقط معامله کاغذی — بدون اتصال کیف پول</span>
+      {% if synthetic %}<span class="badge synthetic">{{ demo_label }}</span>{% endif %}
+    </h1>
+    <div class="sub">
+      این ابزار فقط داده‌های فقط-خواندنی را رصد می‌کند و استراتژی را با موجودی شبیه‌سازی‌شدهٔ ۳۰ دلاری می‌سنجد.
+      هیچ سفارش واقعی، کیف پول یا کلیدی در این برنامه وجود ندارد. امتیاز ریسک خروجی قواعد است، نه احتمال یا تضمین امنیت.
+      مقادیر پیش‌فرض (موجودی ۳۰ دلاری، حداقل امتیاز ۶۵، حد ضرر ۱۴٪) مقادیر نمایشیِ اعتبارسنجی‌نشده‌اند و توصیهٔ سرمایه‌گذاری نیستند؛
+      هیچ نتیجه‌ای از این داده‌های سینتیک، پیش‌بینی بازده واقعی نیست.
+    </div>
+  </header>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <nav class="tabs">
+    <button data-tab="dashboard" class="active">داشبورد</button>
+    <button data-tab="tokens">توکن‌ها و ریسک</button>
+    <button data-tab="journal">دفتر روزنامه معاملات</button>
+    <button data-tab="backtest">بک‌تست سینتیک</button>
+    <button id="btn-scan" class="btn">اجرای اسکن</button>
+    <button id="btn-backtest" class="btn">اجرای بک‌تست</button>
+    <button id="btn-close-position" class="btn">بستن موقعیت کاغذی</button>
+    <a class="btn" href="/api/export.json">خروجی JSON</a>
+    <a class="btn" href="/api/tokens.csv">خروجی توکن‌ها CSV</a>
+    <a class="btn" href="/api/export.csv">خروجی معاملات CSV</a>
+    <a class="btn" href="/api/ledger.csv">خروجی دفتر کل CSV</a>
+  </nav>
+
+  <main>
+    <section data-tab="dashboard">
+      <div class="cards">
+        <div class="card">
+          <h3>موجودی کاغذی (دلار)</h3>
+          <div class="value" id="card-cash">…</div>
+          <div class="note">موجودی شبیه‌سازی‌شدهٔ اولیه (مقدار پیش‌فرض آزمایشی، بدون واریز یا برداشت)</div>
+        </div>
+        <div class="card">
+          <h3>سود/زیان محقق‌شده (کاغذی)</h3>
+          <div class="value" id="card-realized">…</div>
+          <div class="note">پس از هزینه‌های فرضی کارمزد و لغزش</div>
+        </div>
+        <div class="card">
+          <h3>معاملات بسته‌شده / نرخ برد توصیفی</h3>
+          <div class="value" id="card-trades">…</div>
+          <div class="note">نرخ برد به‌تنهایی معیار ارزیابی نیست</div>
+        </div>
+        <div class="card">
+          <h3>سود/زیان خالص کاغذی</h3>
+          <div class="value" id="card-netpnl">…</div>
+          <div class="note">شامل کارمزد و لغزش شبیه‌سازی‌شده</div>
+        </div>
+        <div class="card">
+          <h3>سرویس‌دهندهٔ داده</h3>
+          <div class="value" id="card-provider">…</div>
+          <div class="note">تازگی و خطاهای منبع داده در همین کارت دیده می‌شود</div>
+        </div>
+        <div class="card">
+          <h3>وضعیت آخرین اسکن</h3>
+          <div class="value" id="card-scan">…</div>
+          <div class="note">فاصلهٔ اسکن: {{ scan_interval_seconds }} ثانیه</div>
+        </div>
+        <div class="card">
+          <h3>سازگاری دفتر کل</h3>
+          <div class="value" id="card-recon">…</div>
+          <div class="note">هر تغییر موجودی باید با سفارش‌ها تراز باشد</div>
+        </div>
+      </div>
+
+      <section>
+        <h2>معیارهای عملکرد کاغذی (توصیفی)</h2>
+        <table>
+          <thead>
+            <tr><th>معیار</th><th>مقدار</th></tr>
+          </thead>
+          <tbody id="metrics-body">
+            <tr><td colspan="2" class="muted">در حال بارگذاری…</td></tr>
+          </tbody>
+        </table>
+        <p class="small muted" id="metrics-note"></p>
+      </section>
+
+      <section>
+        <h2>موقعیت باز کاغذی</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>نماد</th><th>تعداد</th><th>قیمت ورود</th><th>حد ضرر</th>
+              <th>سود/زیان باز</th><th>زمان ورود</th><th>توضیح</th>
+            </tr>
+          </thead>
+          <tbody id="position-body">
+            <tr><td colspan="7" class="muted">در حال بارگذاری…</td></tr>
+          </tbody>
+        </table>
+        <p class="small muted">
+          حداکثر یک موقعیت بازی همزمان. حد ضرر فقط در شبیه‌ساز اعمال می‌شود؛ در بازار واقعی گپ قیمت یا نقدشوندگی کم می‌تواند خروج را متفاوت (و بدتر) کند.
+        </p>
+      </section>
+    </section>
+
+    <section data-tab="tokens" hidden>
+      <h2>توکن‌های ارزیابی‌شده (شامل رد شده‌ها برای حسابرسی)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>نماد</th><th>امتیاز</th><th>برچسب</th><th>قیمت</th><th>نقدشوندگی</th>
+            <th>حجم ۲۴س</th><th>عمر داده (ثانیه)</th><th>زمان ارزیابی</th>
+            <th>منبع</th><th>دلایل</th><th>شواهد و کدها</th>
+          </tr>
+        </thead>
+        <tbody id="tokens-body">
+          <tr><td colspan="11" class="muted">در حال بارگذاری…</td></tr>
+        </tbody>
+      </table>
+      <p class="small muted">
+        فیلدهای گم‌شده، کهنه یا تأییدنشده هرگز «قبول» حساب نمی‌شوند و به برچسب «توقف — داده ناکافی» یا «رد شده» می‌رسند.
+        {% if synthetic %}در حالت نمایشی همهٔ داده‌ها SYNTHETIC هستند و بازتاب بازار واقعی نیستند.{% endif %}
+      </p>
+    </section>
+
+    <section data-tab="journal" hidden>
+      <h2>معاملات کاغذی (ورود تا خروج)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>نماد</th><th>وضعیت</th><th>زمان ورود</th><th>زمان خروج</th>
+            <th>قیمت ورود</th><th>قیمت خروج</th><th>علت ورود</th><th>علت خروج</th>
+            <th>کارمزد کل</th><th>لغزش کل</th><th>PnL پیش از هزینه‌ها</th><th>PnL پس از هزینه‌ها</th>
+          </tr>
+        </thead>
+        <tbody id="trades-body">
+          <tr><td colspan="12" class="muted">در حال بارگذاری…</td></tr>
+        </tbody>
+      </table>
+      <h2>سفارش‌های کاغذی</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>زمان</th><th>نماد</th><th>سمت</th><th>وضعیت</th>
+            <th>علت (قاعده)</th><th>حجم پرشده (دلار)</th><th>کارمزد</th><th>جزئیات اجرا</th>
+          </tr>
+        </thead>
+        <tbody id="journal-body">
+          <tr><td colspan="8" class="muted">در حال بارگذاری…</td></tr>
+        </tbody>
+      </table>
+      <h2>دفتر کل (گزارش حسابرسی)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>زمان</th><th>نوع</th><th>تغییر موجودی</th><th>مانده پس از تغییر</th><th>شرح</th><th>سینتیک</th>
+          </tr>
+        </thead>
+        <tbody id="ledger-body">
+          <tr><td colspan="6" class="muted">در حال بارگذاری…</td></tr>
+        </tbody>
+      </table>
+      <p class="small muted">همهٔ زمان‌ها به‌صورت UTC ذخیره و به‌صورت محلی نمایش داده می‌شوند.</p>
+    </section>
+
+    <section data-tab="backtest" hidden>
+      <h2>بک‌تست فقط با دادهٔ سینتیک مهرشده</h2>
+      <div id="backtest-container">
+        <p class="muted">هنوز بک‌تست اجرا نشده است. با دکمهٔ «اجرای بک‌تست» فقط روی داده سینتیک اجرا کنید.</p>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,188 @@
+:root {
+  color-scheme: dark;
+  --bg: #0b1020;
+  --panel: #121a33;
+  --panel-2: #0f1730;
+  --border: #243055;
+  --text: #e8ecf8;
+  --muted: #9aa6c8;
+  --accent: #6ea8fe;
+  --pass: #3ecf8e;
+  --warn: #f5c04a;
+  --fail: #f26d6d;
+  --unknown: #8b93a7;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: Vazirmatn, "Segoe UI", Tahoma, sans-serif;
+  direction: rtl;
+  text-align: right;
+}
+
+header {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border);
+  background: linear-gradient(180deg, #101832, #0b1020);
+}
+
+header h1 { font-size: 20px; margin: 0 0 4px; }
+header .sub { color: var(--muted); font-size: 13px; }
+
+.badge {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  background: #1a2344;
+  margin-inline-start: 8px;
+  vertical-align: middle;
+}
+
+.badge.synthetic { color: var(--warn); border-color: var(--warn); }
+.badge.paper { color: var(--pass); border-color: var(--pass); }
+
+nav.tabs {
+  display: flex;
+  gap: 8px;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+nav.tabs button {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 14px;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 13px;
+}
+
+nav.tabs button.active { border-color: var(--accent); color: var(--accent); }
+
+main { padding: 16px 20px 40px; max-width: 1200px; }
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+.card h3 {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: normal;
+}
+
+.card .value { font-size: 18px; font-weight: 600; direction: ltr; text-align: right; }
+.card .note { font-size: 11px; color: var(--muted); margin-top: 4px; }
+
+section { margin-bottom: 22px; }
+section h2 { font-size: 16px; margin: 0 0 10px; }
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+th, td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: right;
+  vertical-align: top;
+}
+
+th { background: var(--panel-2); color: var(--muted); font-weight: 500; font-size: 12px; }
+
+tr:hover td { background: #16203f; }
+
+.num { direction: ltr; font-family: ui-monospace, "Cascadia Mono", monospace; font-size: 12px; }
+
+.label-PAPER_BUY_CANDIDATE { color: var(--pass); }
+.label-HOLD_INSUFFICIENT_DATA { color: var(--warn); }
+.label-REJECT { color: var(--fail); }
+.status-UNKNOWN { color: var(--unknown); }
+.status-PASS { color: var(--pass); }
+.status-WARN { color: var(--warn); }
+.status-FAIL { color: var(--fail); }
+
+details { margin: 0; }
+details summary { cursor: pointer; color: var(--accent); font-size: 12px; }
+
+.evidence {
+  margin: 8px 0 0;
+  padding: 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.evidence ul { margin: 4px 0; padding-inline-start: 18px; }
+.evidence .muted { color: var(--muted); }
+.evidence pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  direction: ltr;
+  text-align: left;
+  margin: 0;
+}
+.evidence table { font-size: 11px; margin-top: 6px; }
+
+.banner {
+  border: 1px solid var(--warn);
+  background: rgba(245, 192, 74, 0.08);
+  color: var(--warn);
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  font-size: 13px;
+}
+
+.banner.error { border-color: var(--fail); color: var(--fail); background: rgba(242, 109, 109, 0.08); }
+
+.btn {
+  background: #1a2344;
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  border-radius: 8px;
+  padding: 8px 16px;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 13px;
+}
+
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+a { color: var(--accent); }
+
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+
+@media (max-width: 640px) {
+  main { padding: 12px 10px 30px; }
+  th, td { padding: 6px 8px; font-size: 12px; }
+  table { font-size: 12px; }
+}

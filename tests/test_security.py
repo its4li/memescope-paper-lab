@@ -1,0 +1,149 @@
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+from memescope.app import create_app
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[1] / "memescope"
+SOURCE_FILES = sorted(PACKAGE_ROOT.rglob("*.py"))
+
+FORBIDDEN_MODULES = {
+    "solana",
+    "solders",
+    "web3",
+    "eth_account",
+    "bitcoinlib",
+    "ccxt",
+    "binance",
+    "telegram",
+    "python_telegram_bot",
+    "subprocess",
+    "socket",
+}
+
+FORBIDDEN_CALL_NAMES = {
+    "send_transaction",
+    "send_raw_transaction",
+    "sign_transaction",
+    "sign_message",
+    "sign_all_transactions",
+    "send_and_confirm_transaction",
+    "place_order",
+    "create_order",
+    "submit_order",
+    "withdraw",
+    "deposit",
+    "transfer",
+    "swap",
+    "execute_trade",
+}
+
+FORBIDDEN_SUBSTRINGS = (
+    "private_key",
+    "privatekey",
+    "seed_phrase",
+    "seedphrase",
+    "mnemonic",
+    "secret_key",
+    "solana.rpc",
+    "solana_rpc",
+    "jupiter",
+    "raydium_sdk",
+    "pump.fun",
+    "walletconnect",
+    "/swap",
+    "swap_route",
+)
+
+
+def iter_nodes():
+    for path in SOURCE_FILES:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        yield path, tree
+
+
+def test_no_blockchain_or_exchange_sdks_are_imported():
+    offences = []
+    for path, tree in iter_nodes():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[0] in FORBIDDEN_MODULES:
+                        offences.append(f"{path.name}:{node.lineno} imports {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module.split(".")[0] in FORBIDDEN_MODULES:
+                    offences.append(f"{path.name}:{node.lineno} imports from {node.module}")
+    assert offences == [], offences
+
+
+def test_no_order_or_transaction_submission_calls_exist():
+    offences = []
+    for path, tree in iter_nodes():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                name = ""
+                if isinstance(node.func, ast.Name):
+                    name = node.func.id
+                elif isinstance(node.func, ast.Attribute):
+                    name = node.func.attr
+                if name.lower() in FORBIDDEN_CALL_NAMES:
+                    offences.append(f"{path.name}:{node.lineno} calls {name}")
+    assert offences == [], offences
+
+
+def test_source_contains_no_credentials_or_trading_endpoints():
+    offences = []
+    for path in SOURCE_FILES:
+        if path.name == "test_security.py":
+            continue
+        text = path.read_text(encoding="utf-8").lower()
+        for needle in FORBIDDEN_SUBSTRINGS:
+            if needle in text:
+                offences.append(f"{path.name}: {needle}")
+    assert offences == [], offences
+
+
+def test_no_put_or_delete_routes_are_registered(config):
+    app = create_app(config, start_background=False)
+    methods = set()
+    for route in app.routes:
+        methods.update(getattr(route, "methods", set()) or set())
+    assert "PUT" not in methods
+    assert "PATCH" not in methods
+    assert "DELETE" not in methods
+
+    paths = {getattr(route, "path", "") for route in app.routes}
+    for path in paths:
+        lowered = path.lower()
+        assert "live" not in lowered
+        assert "wallet" not in lowered
+        assert "order" not in lowered or "paper" in lowered or lowered.endswith("/orders") is False
+
+
+def test_only_paper_code_can_change_cash_balance(config):
+    app = create_app(config, start_background=False)
+    routes = {getattr(route, "path", "") for route in app.routes}
+    assert "/api/paper/close" in routes
+    assert all("trade" not in path for path in routes)
+    assert all("buy" not in path for path in routes)
+    assert all("sell" not in path for path in routes)
+
+
+def test_default_binding_is_loopback(config):
+    assert config.app.bind_host in {"127.0.0.1", "localhost", "::1"}
+    assert config.app.allow_remote_bind is False
+
+
+def test_llm_cannot_trade_or_alter_limits(config):
+    assert config.llm.enabled is False
+    assert config.llm.cannot_trade is True
+    assert config.llm.cannot_modify_risk_limits is True
+    assert config.llm.requires_separate_api_key is True
+    assert not hasattr(config.llm, "api_key")
+
+
+def test_paper_only_flag_is_literal(config):
+    assert config.app.paper_trading_only is True
+    assert config.ensure_safe_mode() is None

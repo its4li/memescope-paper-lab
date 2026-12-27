@@ -1,0 +1,433 @@
+// MemeScope Paper Lab - read-only dashboard client.
+// The UI never sends orders, keys, or wallet data anywhere. Provider strings
+// are escaped before insertion into HTML.
+
+const state = {
+  tab: "dashboard",
+  tokens: [],
+  journal: null,
+  backtest: null,
+};
+
+const TOKEN_LIMITS = {
+  PAPER_BUY_CANDIDATE: "واجد شرایط (کاغذی)",
+  HOLD_INSUFFICIENT_DATA: "توقف - داده ناکافی",
+  REJECT: "رد شده",
+};
+
+const FACTOR_LABELS = {
+  authorities: "اختیار ضرب و انجماد",
+  liquidity_lock: "قفل/سوزاندن نقدشوندگی",
+  holder_concentration: "تمرکز دارندگان",
+  pool_depth_impact: "عمق استخر و اثر قیمت",
+  pair_age: "سن جفت",
+  buy_sell_balance: "تعادل خرید و فروش",
+  unique_wallets: "کیف پول‌های یکتا",
+  wash_volume: "حجم مشکوک به واش",
+  developer_history: "تاریخ کیف پول توسعه‌دهنده",
+};
+
+const STATUS_LABELS = { PASS: "قبول", WARN: "هشدار", FAIL: "رد", UNKNOWN: "نامشخص" };
+const TRADE_STATUS_LABELS = { OPEN: "باز", CLOSED: "بسته" };
+const ORDER_STATUS_LABELS = { FILLED: "پرشده", PARTIAL: "پرشده جزئی", REJECTED: "ردشده", BLOCKED: "مسدود" };
+const SCAN_STATUS_LABELS = {
+  COMPLETED: "کامل",
+  COMPLETED_WITH_ERRORS: "کامل با خطا",
+  FAILED: "ناموفق",
+  RUNNING: "در حال اجرا",
+};
+
+function el(id) {
+  return document.getElementById(id);
+}
+
+function esc(value) {
+  return String(value === null || value === undefined ? "" : value).replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[char]));
+}
+
+function fmt(value, digits = 2) {
+  if (value === null || value === undefined || value === "") return "UNKNOWN";
+  const num = Number(value);
+  if (!Number.isFinite(num)) return esc(value);
+  return num.toLocaleString("en-US", { maximumFractionDigits: digits });
+}
+
+function fmtTime(value) {
+  if (!value) return "UNKNOWN";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return esc(value);
+  const local = date.toLocaleString("fa-IR", { dateStyle: "short", timeStyle: "medium" });
+  return `${esc(local)} <span class="muted small">(UTC: ${esc(value)})</span>`;
+}
+
+function setBanner(message, isError) {
+  const banner = el("banner");
+  if (!message) {
+    banner.hidden = true;
+    return;
+  }
+  banner.hidden = false;
+  banner.classList.toggle("error", Boolean(isError));
+  banner.textContent = message;
+}
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+
+async function loadDashboard() {
+  const data = await api("/api/dashboard");
+  const paper = data.paper || {};
+  el("card-cash").textContent = fmt(paper.cash_balance_usd, 4);
+  el("card-realized").textContent = fmt(paper.realized_pnl_usd, 4);
+  const metrics = paper.metrics || {};
+  el("card-trades").textContent =
+    `${fmt(metrics.closed_trade_count, 0)} / ${fmt(metrics.win_rate === null || metrics.win_rate === undefined ? "UNKNOWN" : metrics.win_rate, 2)}`;
+  el("card-netpnl").textContent = fmt(metrics.net_pnl_after_assumed_costs_usd, 4);
+  el("metrics-body").innerHTML = metricsHtml(metrics);
+  el("metrics-note").textContent = [metrics.sample_warning, metrics.assumptions_note].filter(Boolean).join(" ");
+
+  const freshness = data.provider_freshness || {};
+  const providerName = data.provider ? data.provider.name : "UNKNOWN";
+  const staleBadge = freshness.is_stale
+    ? ' <span class="status-WARN">داده کهنه</span>'
+    : "";
+  el("card-provider").innerHTML =
+    `${esc(providerName)} <span class="muted small">(${data.synthetic ? "SYNTHETIC" : "read-only"})</span>${staleBadge}<br>` +
+    `<span class="muted small">آخرین داده: ${fmtTime(freshness.latest_snapshot_at)}` +
+    `${freshness.age_seconds === null || freshness.age_seconds === undefined ? "" : ` — عمر: ${fmt(freshness.age_seconds, 0)} ثانیه`}</span>`;
+
+  const scan = data.last_scan;
+  el("card-scan").innerHTML = scan
+    ? `${esc(SCAN_STATUS_LABELS[scan.status] || scan.status)} <span class="muted small">دیده‌شده: ${fmt(scan.tokens_seen, 0)}</span>`
+    : "هنوز اسکنی انجام نشده";
+  el("card-recon").innerHTML = data.reconciliation && data.reconciliation.ok
+    ? '<span class="status-PASS">متراکم</span>'
+    : `<span class="status-FAIL">ناهماهنگ</span> <span class="small muted">${esc((data.reconciliation && data.reconciliation.errors || []).join(", "))}</span>`;
+
+  const errors = data.recent_errors || [];
+  setBanner(
+    errors.length ? `خطاهای اخیر سرویس‌دهنده: ${errors.join(" | ")}` : null,
+    Boolean(errors.length)
+  );
+
+  const pos = data.open_position;
+  const posBody = el("position-body");
+  if (pos && pos.position) {
+    const p = pos.position;
+    posBody.innerHTML = `
+      <tr>
+        <td>${esc(p.symbol)}</td>
+        <td class="num">${fmt(p.quantity, 10)}</td>
+        <td class="num">${fmt(p.entry_fill_price_usd, 10)}</td>
+        <td class="num">${fmt(p.stop_loss_price_usd, 10)}</td>
+        <td class="num">${fmt(pos.unrealized_pnl_usd === null || pos.unrealized_pnl_usd === undefined ? "UNKNOWN" : pos.unrealized_pnl_usd, 4)}</td>
+        <td>${fmtTime(p.opened_at)}</td>
+        <td class="muted small">ارزش لحظه‌ای فقط با داده تازه به‌روز می‌شود؛ بدون داده تازه UNKNOWN است.</td>
+      </tr>`;
+  } else {
+    posBody.innerHTML = '<tr><td colspan="7" class="muted">موقعیت بازی کاغذی باز نیست</td></tr>';
+  }
+}
+
+function percentOrUnknown(value, digits = 2) {
+  if (value === null || value === undefined) return "UNKNOWN";
+  const num = Number(value);
+  return Number.isFinite(num) ? `${fmt(num * 100, digits)}%` : "UNKNOWN";
+}
+
+function metricsHtml(metrics) {
+  const pfNote = {
+    defined: "",
+    undefined_no_losses: " (تعریف‌نشده: بدون معامله زیان‌ده)",
+    undefined_no_trades: " (تعریف‌نشده: بدون معامله)",
+  }[metrics.profit_factor_note] || "";
+  const rows = [
+    ["تعداد معاملات بسته‌شده", fmt(metrics.closed_trade_count, 0)],
+    ["حجم نمونه", fmt(metrics.sample_size, 0)],
+    ["نرخ برد (توصیفی)", percentOrUnknown(metrics.win_rate)],
+    ["سود/زیان خالص پس از هزینه‌های فرضی (دلار)", fmt(metrics.net_pnl_after_assumed_costs_usd, 4)],
+    ["میانگین معامله برنده (دلار)", metrics.average_win_usd === null || metrics.average_win_usd === undefined ? "UNKNOWN" : fmt(metrics.average_win_usd, 4)],
+    ["میانگین معامله بازنده (دلار)", metrics.average_loss_usd === null || metrics.average_loss_usd === undefined ? "UNKNOWN" : fmt(metrics.average_loss_usd, 4)],
+    ["انتظار ریاضی هر معامله (دلار)", metrics.expectancy_per_closed_trade_usd === null || metrics.expectancy_per_closed_trade_usd === undefined ? "UNKNOWN" : fmt(metrics.expectancy_per_closed_trade_usd, 4)],
+    ["ضریب سود", metrics.profit_factor === null || metrics.profit_factor === undefined ? `UNKNOWN${pfNote}` : fmt(metrics.profit_factor, 3)],
+    ["حداکثر افت سرمایه (دلار / درصد)", `${fmt(metrics.max_drawdown_usd, 4)} / ${fmt(metrics.max_drawdown_pct, 2)}%`],
+    ["سود/زیان باز محقق‌نشده (دلار)", metrics.open_unrealized_pnl_usd === null || metrics.open_unrealized_pnl_usd === undefined ? "UNKNOWN" : fmt(metrics.open_unrealized_pnl_usd, 4)],
+  ];
+  return rows.map(([label, value]) => `<tr><td>${esc(label)}</td><td class="num">${value}</td></tr>`).join("");
+}
+
+function keyMetric(item, name, digits) {
+  const fields = (item.snapshot && item.snapshot.fields) || {};
+  const field = fields[name];
+  return field && field.value !== null && field.value !== undefined ? fmt(field.value, digits) : "UNKNOWN";
+}
+
+async function loadTokens() {
+  const data = await api("/api/tokens?limit=200");
+  state.tokens = data.items || [];
+  const body = el("tokens-body");
+  if (!state.tokens.length) {
+    body.innerHTML = '<tr><td colspan="11" class="muted">هنوز ارزی ارزیابی نشده است</td></tr>';
+    return;
+  }
+  body.innerHTML = state.tokens.map((item) => {
+    const reasons = (item.reasons || []).join("، ");
+    const labelText = TOKEN_LIMITS[item.label] || item.label;
+    return `
+      <tr>
+        <td>${esc(item.symbol)}</td>
+        <td class="num">${fmt(item.score, 1)}</td>
+        <td class="label-${esc(item.label)}">${esc(labelText)}</td>
+        <td class="num">${keyMetric(item, "price_usd", 6)}</td>
+        <td class="num">${keyMetric(item, "liquidity_usd", 0)}</td>
+        <td class="num">${keyMetric(item, "volume_24h_usd", 0)}</td>
+        <td class="num">${fmt(item.data_age_seconds, 0)}</td>
+        <td class="num">${fmt(item.assessed_at ? item.assessed_at : "UNKNOWN")}</td>
+        <td>${item.synthetic ? '<span class="badge synthetic">SYNTHETIC</span>' : "read-only"}</td>
+        <td class="small muted">${esc(reasons.slice(0, 80) || "—")}</td>
+        <td><details><summary>شواهد</summary><div class="evidence">${renderEvidence(item)}</div></details></td>
+      </tr>`;
+  }).join("");
+}
+
+function yesNo(value) {
+  return value === true ? "بله" : value === false ? "خیر" : "نامشخص";
+}
+
+function valueOrUnknown(value, unit = "") {
+  return value === null || value === undefined ? "UNKNOWN" : `${fmt(value, 6)}${unit}`;
+}
+
+function factorPersian(factor) {
+  const e = factor.evidence || {};
+  switch (factor.factor) {
+    case "authorities":
+      return `اختیار ضرب: ${esc(e.mint_authority || "UNKNOWN")}؛ اختیار انجماد: ${esc(e.freeze_authority || "UNKNOWN")}`;
+    case "liquidity_lock":
+      return `قابل تأیید: ${yesNo(e.verifiable)}؛ قفل: ${valueOrUnknown(e.lp_locked_usd, " دلار")}؛ سوزانده: ${valueOrUnknown(e.lp_burned_usd, " دلار")}؛ نسبت پوشش: ${valueOrUnknown(e.secured_ratio, "")}`;
+    case "holder_concentration":
+      return `سهم ۱۰ دارنده برتر: ${valueOrUnknown(e.top10_pct, "٪")}؛ بزرگ‌ترین دارنده: ${valueOrUnknown(e.top1_pct, "٪")}؛ سقف‌ها: ${fmt(e.max_top10_pct, 1)}٪ / ${fmt(e.max_top1_pct, 1)}٪`;
+    case "pool_depth_impact":
+      return `نقدشوندگی: ${valueOrUnknown(e.liquidity_usd, " دلار")} (حداقل ${fmt(e.min_liquidity_usd, 0)} دلار)؛ اثر تخمینی ۱۰۰۰ دلار: ${valueOrUnknown(e.estimated_price_impact_pct, "٪")} (حداکثر ${fmt(e.max_price_impact_pct, 2)}٪)`;
+    case "pair_age":
+      return `سن جفت: ${e.pair_age_seconds === null || e.pair_age_seconds === undefined ? "UNKNOWN" : fmt(e.pair_age_seconds, 0) + " ثانیه"}؛ بازه: ${fmt(e.min_age_seconds, 0)} تا ${fmt(e.max_age_seconds, 0)} ثانیه`;
+    case "buy_sell_balance":
+      return `خرید: ${valueOrUnknown(e.buys_24h, "")}؛ فروش: ${valueOrUnknown(e.sells_24h, "")}؛ نسبت: ${valueOrUnknown(e.buy_sell_ratio, "")}؛ بازه مجاز: ${fmt(e.min_ratio, 2)} تا ${fmt(e.max_ratio, 2)}`;
+    case "unique_wallets":
+      return `کیف پول یکتا: ${valueOrUnknown(e.unique_wallets, "")} از ${valueOrUnknown(e.total_txns, "")} تراکنش؛ نسبت: ${valueOrUnknown(e.wallet_txn_ratio, "")}؛ حداقل‌ها: ${fmt(e.min_unique_wallets, 0)} و ${fmt(e.min_wallet_txn_ratio, 2)}`;
+    case "wash_volume":
+      return `نسبت تکرار کیف پول: ${valueOrUnknown(e.repeat_ratio, "")} (آستانه ${fmt(e.wash_trade_repeat_ratio, 2)})؛ حجم/نقدشوندگی: ${valueOrUnknown(e.volume_to_liquidity_ratio, "")} (آستانه ${fmt(e.max_volume_to_liquidity_ratio, 1)}). این فقط یک نشانهٔ اکتشافی است، نه اثبات واش‌تریدینگ.`;
+    case "developer_history":
+      return `تاریخ تأییدشده: ${yesNo(e.history_verified)}؛ پیوند تأییدشده: ${yesNo(e.link_verified)}؛ رویدادهای قبلی: ${valueOrUnknown(e.prior_rugs, "")}. بدون شاهد تأییدشده هیچ ادعایی دربارهٔ کیف پول توسعه‌دهنده مطرح نمی‌شود.`;
+    default:
+      return esc((factor.observed || []).join(" "));
+  }
+}
+
+function renderEvidence(item) {
+  const rows = (item.breakdown || []).map((factor) => {
+    const status = factor.status;
+    return `
+      <div>
+        <strong>${esc(FACTOR_LABELS[factor.factor] || factor.factor)}</strong>
+        <span class="muted small">(${esc(factor.factor)})</span>
+        <span class="status-${esc(status)}">[${esc(STATUS_LABELS[status] || status)}]</span>
+        <span class="muted">وزن: ${fmt(factor.weight, 1)} / امتیاز: ${fmt(factor.points, 1)}</span>
+        <div>${factorPersian(factor)}</div>
+        <div class="small muted">کدهای دلیل: ${esc((factor.reasons || []).join(", "))}</div>
+      </div>`;
+  });
+  const fields = (item.snapshot && item.snapshot.fields) || {};
+  const provenance = Object.entries(fields).map(([name, field]) => {
+    const value = field.value === null || field.value === undefined ? "UNKNOWN" : String(field.value);
+    return `
+      <tr>
+        <td>${esc(name)}</td>
+        <td>${esc(value)}</td>
+        <td>${esc(field.source)}</td>
+        <td>${fmtTime(field.observed_at)}</td>
+        <td>${field.verified ? "تأییدشده" : "تأییدنشده"}</td>
+        <td>${field.synthetic ? "SYNTHETIC" : "read-only"}</td>
+      </tr>`;
+  }).join("");
+  const missing = (item.missing_critical || []).length
+    ? `<div class="small status-FAIL">فیلدهای بحرانی ناشناخته: ${esc(item.missing_critical.join("، "))}</div>`
+    : "";
+  return `
+    <div>${rows.join("<hr>")}</div>${missing}
+    <details>
+      <summary>منبع، زمان مشاهده و وضعیت تأیید هر فیلد</summary>
+      <table>
+        <thead><tr><th>فیلد</th><th>مقدار</th><th>منبع</th><th>زمان مشاهده (UTC + محلی)</th><th>تأیید</th><th>نوع</th></tr></thead>
+        <tbody>${provenance}</tbody>
+      </table>
+    </details>`;
+}
+
+async function loadJournal() {
+  const data = await api("/api/journal?limit=200");
+  const tradesBody = el("trades-body");
+  const trades = data.trades || [];
+  if (!trades.length) {
+    tradesBody.innerHTML = '<tr><td colspan="12" class="muted">هنوز معامله کاغذی ثبت نشده است</td></tr>';
+  } else {
+    tradesBody.innerHTML = trades.map((trade) => {
+      const feeTotal = Number(trade.entry_fee_usd || 0) + Number(trade.exit_fee_usd || 0);
+      const slipTotal = Number(trade.entry_slippage_usd || 0) + Number(trade.exit_slippage_usd || 0);
+      return `
+        <tr>
+          <td>${esc(trade.symbol)}</td>
+          <td>${esc(TRADE_STATUS_LABELS[trade.status] || trade.status)}</td>
+          <td class="num small">${fmtTime(trade.opened_at)}</td>
+          <td class="num small">${trade.closed_at ? fmtTime(trade.closed_at) : "—"}</td>
+          <td class="num">${fmt(trade.entry_fill_price_usd, 10)}</td>
+          <td class="num">${trade.exit_fill_price_usd === null || trade.exit_fill_price_usd === undefined ? "—" : fmt(trade.exit_fill_price_usd, 10)}</td>
+          <td class="small">${esc(trade.entry_reason)}</td>
+          <td class="small">${esc(trade.exit_reason || "—")}</td>
+          <td class="num">${fmt(feeTotal, 6)}</td>
+          <td class="num">${fmt(slipTotal, 6)}</td>
+          <td class="num">${trade.status === "CLOSED" ? fmt(trade.pnl_before_costs_usd, 6) : "—"}</td>
+          <td class="num">${trade.status === "CLOSED" ? fmt(trade.realized_pnl_usd, 6) : "—"}</td>
+        </tr>`;
+    }).join("");
+  }
+  const body = el("journal-body");
+  const orders = data.orders || [];
+  if (!orders.length) {
+    body.innerHTML = '<tr><td colspan="8" class="muted">هنوز سفارش کاغذی ثبت نشده است</td></tr>';
+  } else {
+    body.innerHTML = orders.map((order) => `
+      <tr>
+        <td class="num small">${fmtTime(order.created_at)}</td>
+        <td>${esc(order.symbol)}</td>
+        <td>${order.side === "BUY" ? "خرید" : "فروش"}</td>
+        <td>${esc(ORDER_STATUS_LABELS[order.status] || order.status)}</td>
+        <td class="num small">${esc(order.reason)}</td>
+        <td class="num">${fmt(order.filled_notional_usd, 4)}</td>
+        <td class="num">${fmt(order.fee_usd, 4)}</td>
+        <td><details><summary>مفروضات و جزئیات</summary><div class="evidence"><pre class="small">${esc(JSON.stringify(order.details || {}, null, 2))}</pre></div></details></td>
+      </tr>`).join("");
+  }
+  const ledgerBody = el("ledger-body");
+  const ledger = data.ledger || [];
+  ledgerBody.innerHTML = ledger.length
+    ? ledger.map((entry) => `
+        <tr>
+          <td class="num small">${fmtTime(entry.created_at)}</td>
+          <td class="small">${esc(entry.entry_type)}</td>
+          <td class="num">${fmt(entry.cash_delta_usd, 6)}</td>
+          <td class="num">${fmt(entry.balance_after_usd, 6)}</td>
+          <td class="small muted">${esc(entry.memo)}</td>
+          <td>${entry.synthetic ? "SYNTHETIC" : ""}</td>
+        </tr>`).join("")
+    : '<tr><td colspan="6" class="muted">دفتر کل خالی است</td></tr>';
+}
+
+async function loadBacktest() {
+  const data = await api("/api/backtest");
+  state.backtest = data.report;
+  renderBacktest();
+}
+
+function renderBacktest() {
+  const container = el("backtest-container");
+  const report = state.backtest;
+  if (!report) {
+    container.innerHTML = '<p class="muted">هنوز بک‌تست اجرا نشده است. با دکمه زیر فقط روی داده سینتیک اجرا کنید.</p>';
+    return;
+  }
+  const m = report.metrics || {};
+  const coverage = report.coverage || {};
+  container.innerHTML = `
+    <div class="banner">بک‌تست فقط روی داده سینتیک است و هیچ‌گونه پیش‌بینی بازده واقعی نیست.</div>
+    <table>
+      <thead><tr><th>معیار</th><th>مقدار</th></tr></thead>
+      <tbody>${metricsHtml(m)}</tbody>
+    </table>
+    <p class="small muted">${esc([m.sample_warning, m.assumptions_note].filter(Boolean).join(" "))}</p>
+    <p class="small muted">پوشش داده: ${fmt(coverage.bar_count, 0)} کندل، ${fmt(coverage.token_count, 0)} توکن نمادین؛ ${esc(coverage.survivorship_limit || "")}</p>
+    <p class="small muted">تطبیق دفتر کل: ${report.reconciled ? "بله" : "خیر"} — منبع: ${esc(report.data_source)}</p>
+    <h3 class="small">مفروضات</h3>
+    <ul class="small muted">${(report.assumptions || []).map((item) => `<li>${esc(item)}</li>`).join("")}</ul>`;
+}
+
+async function runScan() {
+  const button = el("btn-scan");
+  button.disabled = true;
+  try {
+    const result = await api("/api/scans", { method: "POST" });
+    setBanner(
+      result.status === "BUSY"
+        ? "اسکن دیگری در حال اجراست؛ تلاش بعدی بعد از آزاد شدن قفل."
+        : `اسکن انجام شد: ${result.status}، توکن‌ها: ${result.tokens_seen}`,
+      result.status === "BUSY" || (result.errors || []).length > 0
+    );
+    await Promise.all([loadDashboard(), loadTokens()]);
+  } catch (error) {
+    setBanner(`خطا در اجرای اسکن: ${error.message}`, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function runBacktest() {
+  const button = el("btn-backtest");
+  button.disabled = true;
+  try {
+    const report = await api("/api/backtest", { method: "POST" });
+    state.backtest = report;
+    renderBacktest();
+  } catch (error) {
+    setBanner(`خطا در بک‌تست: ${error.message}`, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function closePosition() {
+  const phrase = window.prompt("برای بستن موقعیت کاغذی عبارت CLOSE PAPER POSITION را وارد کنید:");
+  if (phrase === null) return;
+  try {
+    const result = await api("/api/paper/close", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm: phrase }),
+    });
+    setBanner(`نتیجه بستن موقعیت: ${result.status} ${result.reason || ""}`, !result.ok);
+    await loadDashboard();
+  } catch (error) {
+    setBanner(`خطا: ${error.message}`, true);
+  }
+}
+
+const TAB_LOADERS = {
+  dashboard: loadDashboard,
+  tokens: loadTokens,
+  journal: loadJournal,
+  backtest: loadBacktest,
+};
+
+function switchTab(tab) {
+  state.tab = tab;
+  document.querySelectorAll("nav.tabs button").forEach((button) => {
+    button.classList.toggle("active", button.dataset.tab === tab);
+  });
+  document.querySelectorAll("main > section").forEach((section) => {
+    section.hidden = section.dataset.tab !== tab;
+  });
+  TAB_LOADERS[tab]().catch((error) => setBanner(`خطا در بارگذاری: ${error.message}`, true));
+}
+
+document.querySelectorAll("nav.tabs button").forEach((button) => {
+  button.addEventListener("click", () => switchTab(button.dataset.tab));
+});
+el("btn-scan").addEventListener("click", runScan);
+el("btn-backtest").addEventListener("click", runBacktest);
+el("btn-close-position").addEventListener("click", closePosition);
+
+switchTab("dashboard");

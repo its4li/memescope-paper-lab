@@ -1,0 +1,115 @@
+# UNVALIDATED DEMO VALUES, NOT RECOMMENDATIONS.
+# These defaults reproduce a hypothetical example configuration only.
+# They have not been validated against real market conditions or returns.
+
+data_mode: "demo"
+
+dexscreener:
+  # Optional public, read-only market snapshots. Disabled by default.
+  # It supplies no authority, holder, or LP-lock evidence, so live mode
+  # normally resolves to HOLD / insufficient data.
+  enabled: false
+  base_url: "https://api.dexscreener.com"
+  timeout_seconds: 8
+  max_requests_per_minute: 30
+  search_queries:
+    - "SOL/USDC"
+  chains:
+    - "solana"
+
+app:
+  name: "MemeScope Paper Lab"
+  environment: "local"
+  paper_trading_only: true
+  bind_host: "127.0.0.1"
+  bind_port: 8000
+  database_path: "data/memescope.db"
+  allow_remote_bind: false
+  utc_timestamps: true
+  ui_locale: "fa-IR"
+  max_tokens_per_scan: 12
+  scan_interval_seconds: 60
+  max_requests_per_minute: 30
+  stale_after_seconds: 120
+  demo_mode_label: "SYNTHETIC DEMO DATA"
+
+paper:
+  starting_balance_usd: 30.0
+  max_open_positions: 1
+  min_score: 65
+  stop_loss_pct: 14.0
+  take_profit_pct: 35.0
+  max_position_pct_of_cash: 20.0
+  max_position_pct_of_liquidity: 0.5
+  taker_fee_bps: 100.0
+  slippage_bps: 75.0
+  latency_ms: 1200
+  max_slippage_pct: 3.0
+  allow_partial_fills: true
+  partial_fill_ratio: 0.65
+  # Zero keeps the demo deterministic. Set above zero to exercise the
+  # deterministic hash-based failure simulator (tests use 1.0).
+  sell_failure_probability: 0.0
+  buy_failure_probability: 0.0
+  cooldown_seconds: 1800
+  notes: "Unvalidated demo values, not recommendations."
+
+scoring:
+  # Total weights must equal 100. Missing critical data cannot pass.
+  weights:
+    authorities: 20
+    liquidity_lock: 15
+    holder_concentration: 15
+    pool_depth_impact: 15
+    pair_age: 10
+    buy_sell_balance: 8
+    unique_wallets: 7
+    wash_volume: 6
+    developer_history: 4
+  minimum_liquidity_usd: 15000
+  maximum_price_impact_pct: 4.0
+  minimum_pair_age_seconds: 300
+  maximum_pair_age_seconds: 86400
+  maximum_top10_holder_pct: 35.0
+  maximum_single_holder_pct: 12.0
+  minimum_buy_sell_ratio: 0.45
+  maximum_buy_sell_ratio: 2.5
+  minimum_unique_wallets: 25
+  minimum_wallet_txn_ratio: 0.4
+  maximum_volume_to_liquidity_ratio: 12.0
+  wash_trade_repeat_ratio: 0.65
+  max_dev_wallet_history: 0
+  critical_fields:
+    - "price_usd"
+    - "liquidity_usd"
+    - "volume_24h_usd"
+    - "pair_created_at"
+    - "mint_authority"
+    - "freeze_authority"
+    - "lp_lock_verifiable"
+    - "top10_holder_pct"
+    - "unique_wallets"
+    - "estimated_price_impact_pct"
+    - "buys_24h"
+    - "sells_24h"
+    - "wash_trade_repeat_ratio"
+  fail_closed_reason_codes:
+    - "CRITICAL_FIELD_UNKNOWN"
+    - "STALE_DATA"
+    - "PROVIDER_UNVERIFIED"
+
+backtest:
+  initial_balance_usd: 30.0
+  require_timestamped_history: true
+  strict_timestamp_order: true
+  max_bars_per_token: 500
+  notes: "Backtests run only on timestamped, synthetic fixtures in demo mode."
+
+llm:
+  enabled: false
+  purpose: "explanation_only"
+  cannot_trade: true
+  cannot_modify_risk_limits: true
+  requires_separate_api_key: true
+  base_url: ""
+  model: ""
