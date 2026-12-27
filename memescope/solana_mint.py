@@ -273,6 +273,8 @@ def apply_mint_account_evidence(
 
     observed_now = ensure_utc(now)
     copied = snapshot.model_copy(deep=True)
+    if ensure_utc(copied.fetched_at) < observed_now:
+        copied.fetched_at = observed_now
     raw = dict(copied.raw) if isinstance(copied.raw, dict) else {}
     source = str(_fetch_value(fetch, "source", DEFAULT_RPC_SOURCE_NAME))
     endpoint = str(_fetch_value(fetch, "endpoint", ""))[:200]

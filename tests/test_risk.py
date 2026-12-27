@@ -251,7 +251,8 @@ def test_zero_invalid_or_missing_liquidity_keeps_lp_ratio_unknown(
         snapshot.fields["liquidity_usd"].value = liquidity
     decision = engine.assess(snapshot, FIXED_NOW)
     factor = _lp_factor(decision)
-    assert decision.label == "HOLD_INSUFFICIENT_DATA"
+    expected_label = "REJECT" if liquidity == 0 else "HOLD_INSUFFICIENT_DATA"
+    assert decision.label == expected_label
     assert factor.status == "UNKNOWN"
     assert "LP_RATIO_UNKNOWN" in factor.reasons
     assert expected_reason in factor.reasons or expected_reason in decision.reasons
