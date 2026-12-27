@@ -6,7 +6,7 @@ from decimal import Decimal
 import pytest
 
 from memescope.db import Database
-from memescope.paper import PaperEngine
+from memescope.paper import PaperEngine, dec, price
 from memescope.risk import RiskEngine
 from tests.helpers import FIXED_NOW, at, by_symbol, clone
 
@@ -196,7 +196,10 @@ def test_stop_loss_is_simulator_only_and_can_gap_worse_than_stop(paper_db, snaps
     assert result.reason == "STOP_LOSS"
     trade = db.fetchone("SELECT * FROM trades WHERE id = ?", (buy.trade_id,))
     assert trade["closed_at"] == exit_time.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-    assert trade["exit_quote_price_usd"] == pytest.approx(stop_price * 0.80, rel=1e-8)
+    # The exit quote is stored through the engine's PRICE_STEP quantizer, so derive
+    # the expected value with that same rule instead of comparing raw float products.
+    expected_quote = float(price(stop_price * 0.80))
+    assert trade["exit_quote_price_usd"] == expected_quote
     assert trade["realized_pnl_usd"] < 0
     assert cash(db) == pytest.approx(30.0 + trade["realized_pnl_usd"], abs=1e-7)
     assert engine.reconcile()["ok"] is True
