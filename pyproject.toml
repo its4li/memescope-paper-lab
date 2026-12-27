@@ -19,11 +19,12 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0,<9.0"]
 
-[tool.setuptools]
-packages = ["memescope", "memescope.providers"]
+[tool.setuptools.packages.find]
+include = ["memescope*"]
+namespaces = true
 
 [tool.setuptools.package-data]
-memescope = ["templates/*.html", "static/*"]
+"*" = ["*.html", "*.js", "*.css"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
