@@ -84,6 +84,7 @@ class Scanner:
         risk: RiskEngine,
         paper: PaperEngine,
         mint_account_source: Any | None = None,
+        mint_source: Any | None = None,
         smoke_mode: bool = False,
     ):
         self.db = db
@@ -92,8 +93,9 @@ class Scanner:
         self.risk = risk
         self.paper = paper
         self.smoke_mode = bool(smoke_mode)
-        if mint_account_source is not None:
-            self.mint_account_source = mint_account_source
+        chosen_source = mint_account_source if mint_account_source is not None else mint_source
+        if chosen_source is not None:
+            self.mint_account_source = chosen_source
         elif config.solana_rpc.enabled:
             self.mint_account_source = SolanaRpcGetAccountInfoSource(
                 config.solana_rpc.url,

@@ -258,9 +258,12 @@ def build_smoke_summary(
                 "risk_label": None,
                 "score": None,
                 "score_threshold": float(config.paper.min_score),
+                "threshold": float(config.paper.min_score),
                 "score_meets_threshold": None,
                 "risk_reason_codes": [],
+                "risk_reasons": [],
                 "missing_critical_fields": [],
+                "missing_critical": [],
                 "assessment_id": None,
                 "snapshot_id": None,
                 "assessed_at": None,
@@ -269,6 +272,7 @@ def build_smoke_summary(
                 "refresh_failure": None,
                 "queue_state": None,
                 "queue_defer_reason": None,
+                "queue_reason": None,
                 "defer_reason": None,
                 "exclusion_reason": None,
                 "queue_or_exclusion_reason": None,
@@ -391,9 +395,12 @@ def build_smoke_summary(
                 "risk_label": str(row["label"]),
                 "score": score,
                 "score_threshold": threshold,
+                "threshold": threshold,
                 "score_meets_threshold": bool(score >= threshold) if score is not None else None,
                 "risk_reason_codes": [str(item) for item in reasons] if isinstance(reasons, list) else [],
+                "risk_reasons": [str(item) for item in reasons] if isinstance(reasons, list) else [],
                 "missing_critical_fields": [str(item) for item in missing] if isinstance(missing, list) else [],
+                "missing_critical": [str(item) for item in missing] if isinstance(missing, list) else [],
                 "assessment_id": int(row["id"]),
                 "snapshot_id": int(row["snapshot_id"]),
                 "assessed_at": str(row["assessed_at"]),
@@ -447,6 +454,7 @@ def build_smoke_summary(
             if reason in {"", "AWAITING_EVALUATION"}:
                 reason = str(deferred.get("reason") or "QUEUED_DEFERRED")
             record["queue_defer_reason"] = reason
+            record["queue_reason"] = reason
             record["defer_reason"] = reason
             if not record["evaluated"]:
                 record["status"] = "QUEUED_DEFERRED"
@@ -465,6 +473,7 @@ def build_smoke_summary(
         )
         reason = str(item.get("reason") or "QUEUED_DEFERRED")
         record["queue_defer_reason"] = record.get("queue_defer_reason") or reason
+        record["queue_reason"] = record.get("queue_reason") or reason
         record["defer_reason"] = reason
         if item.get("queued_at") and not record.get("queued_at"):
             record["queued_at"] = item["queued_at"]
@@ -513,6 +522,11 @@ def build_smoke_summary(
         failure = record.get("refresh_failure")
         if failure:
             matches.append(f"POOL_REFRESH_FAILED:{pool_id}:{failure}")
+        for excluded_reason in list(record.get("excluded_occurrences") or []):
+            if str(excluded_reason).startswith(
+                ("POOL_SKIPPED", "DUPLICATE_", "PROVIDER_", "INVALID_", "OHLCV_", "NEW_POOLS_")
+            ):
+                matches.append(excluded_reason)
         for raw in raw_rows:
             raw_error = raw.get("error")
             if not raw_error:
@@ -537,6 +551,8 @@ def build_smoke_summary(
             reason = "QUEUED_DEFERRED"
             record["defer_reason"] = record["defer_reason"] or reason
             record["queue_defer_reason"] = record["queue_defer_reason"] or reason
+            record["queue_reason"] = record["queue_reason"] or reason
+        record["queue_reason"] = record.get("queue_reason") or record.get("queue_defer_reason")
         record["queue_or_exclusion_reason"] = (
             record.get("exclusion_reason")
             or record.get("defer_reason")
@@ -598,6 +614,12 @@ def build_smoke_summary(
     )
     paper_orders_count = len(order_rows)
     paper_positions_count = len(position_rows)
+    total_orders_row = db.fetchone("SELECT COUNT(*) AS c FROM orders")
+    total_positions_row = db.fetchone("SELECT COUNT(*) AS c FROM positions")
+    total_orders_count = int(total_orders_row["c"]) if total_orders_row is not None else paper_orders_count
+    total_positions_count = (
+        int(total_positions_row["c"]) if total_positions_row is not None else paper_positions_count
+    )
     counts = {
         "evaluations": len(assessment_rows),
         "evaluated_pools": evaluated_pool_count,
@@ -665,6 +687,13 @@ def build_smoke_summary(
         "paper_positions_count": paper_positions_count,
         "paper_open_positions_count": open_position_count,
         "counts": counts,
+        "evaluations": len(assessment_rows),
+        "queued_deferred": coverage_queued,
+        "excluded": coverage_excluded,
+        "paper_orders": paper_orders_count,
+        "paper_positions": paper_positions_count,
+        "paper_orders_total_count": total_orders_count,
+        "paper_positions_total_count": total_positions_count,
         "paper_workflow": {
             "paper_only": True,
             "assessments_recorded": len(assessment_rows),
@@ -672,6 +701,8 @@ def build_smoke_summary(
             "orders_recorded": paper_orders_count,
             "positions_recorded": paper_positions_count,
             "open_positions": open_position_count,
+            "paper_orders_count": paper_orders_count,
+            "paper_positions_count": paper_positions_count,
             "reconciliation_ok": bool(paper.reconcile().get("ok")),
         },
         "request_budget": {

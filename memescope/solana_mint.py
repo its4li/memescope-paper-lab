@@ -50,6 +50,10 @@ class ParsedMintAccount:
     decimals: int
     account_data_sha256: str
 
+    @property
+    def has_unreviewed_tlv_extension(self) -> bool:
+        return self.has_unreviewed_extensions
+
 
 def _parse_option_pubkey(raw: bytes, offset: int, label: str) -> str | None:
     tag = int.from_bytes(raw[offset : offset + 4], "little")
@@ -418,6 +422,8 @@ async def fetch_mint_account_info(
     now: datetime,
 ) -> MintAccountFetch:
     method = getattr(source, "get_account_info", None)
+    if method is None:
+        method = getattr(source, "getAccountInfo", None)
     if method is None and callable(source):
         method = source
     if method is None:
@@ -444,15 +450,46 @@ async def fetch_mint_account_info(
         return result
     if isinstance(result, dict) or hasattr(result, "__dict__"):
         try:
+            observed_raw = _fetch_value(result, "observed_at", now)
+            if isinstance(observed_raw, str) and observed_raw.strip():
+                from memescope.models import parse_iso
+
+                observed_value = parse_iso(observed_raw)
+            else:
+                observed_value = observed_raw
+            owner_value = _fetch_value(
+                result, "owner_program", _fetch_value(result, "owner", None)
+            )
+            data_value = _fetch_value(result, "data", None)
+            error_value = _fetch_value(result, "error", None)
+            if error_value is None:
+                if isinstance(data_value, list) and len(data_value) == 2 and data_value[1] == "base64":
+                    try:
+                        data_value = base64.b64decode(str(data_value[0]), validate=True)
+                    except Exception:
+                        error_value = "RPC_INVALID_BASE64"
+                        data_value = None
+                elif isinstance(data_value, str):
+                    try:
+                        data_value = base64.b64decode(data_value, validate=True)
+                    except Exception:
+                        error_value = "RPC_INVALID_BASE64"
+                        data_value = None
             return MintAccountFetch(
                 mint_address=str(_fetch_value(result, "mint_address", mint_address)),
-                source=str(_fetch_value(result, "source", getattr(source, "name", DEFAULT_RPC_SOURCE_NAME))),
-                endpoint=str(_fetch_value(result, "endpoint", getattr(source, "url", "")))[:200],
-                observed_at=ensure_utc(_fetch_value(result, "observed_at", now)),
-                owner_program=_fetch_value(result, "owner_program", None),
-                data=_fetch_value(result, "data", None),
+                source=str(
+                    _fetch_value(
+                        result, "source", getattr(source, "name", DEFAULT_RPC_SOURCE_NAME)
+                    )
+                ),
+                endpoint=str(
+                    _fetch_value(result, "endpoint", getattr(source, "url", ""))
+                )[:200],
+                observed_at=ensure_utc(observed_value),
+                owner_program=owner_value if isinstance(owner_value, str) else None,
+                data=data_value if isinstance(data_value, (bytes, bytearray)) else None,
                 slot=_fetch_value(result, "slot", None),
-                error=_fetch_value(result, "error", None),
+                error=error_value if isinstance(error_value, str) else None,
                 http_status=_fetch_value(result, "http_status", None),
                 synthetic=bool(_fetch_value(result, "synthetic", False)),
             )
@@ -468,3 +505,10 @@ async def fetch_mint_account_info(
 
 
 parse_mint_account = parse_spl_mint_account
+parse_spl_mint = parse_spl_mint_account
+parse_mint = parse_spl_mint_account
+SolanaRpcSource = SolanaRpcGetAccountInfoSource
+SolanaRpcAccountSource = SolanaRpcGetAccountInfoSource
+RpcGetAccountInfoSource = SolanaRpcGetAccountInfoSource
+MintAccountSource = GetAccountInfoSource
+MintAuthoritySource = GetAccountInfoSource

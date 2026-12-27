@@ -271,7 +271,15 @@ class RiskEngine:
             evidence["lp_burned_usd"] = burned
             evidence["lp_burned_usd_status"] = "OK"
         if amount_reasons:
-            return self._unknown("liquidity_lock", amount_reasons, evidence=evidence)
+            evidence["amount_issues"] = list(amount_reasons)
+            observed = [
+                f"{label}: {evidence[label + '_status']}"
+                for label in ("lp_locked_usd", "lp_burned_usd")
+                if evidence.get(label + "_status") != "OK"
+            ]
+            return self._unknown(
+                "liquidity_lock", amount_reasons, observed=observed, evidence=evidence
+            )
         assert locked is not None and burned is not None
 
         ok_liq, liq_raw, liq_issue = self._read(snapshot, "liquidity_usd", now, critical=True, issues=issues)
@@ -283,9 +291,11 @@ class RiskEngine:
             issues.setdefault("liquidity_usd", issue)
             evidence["liquidity_usd"] = None
             evidence["liquidity_usd_status"] = issue
+            evidence["liquidity_issues"] = ["LP_RATIO_UNKNOWN", f"LIQUIDITY_{issue}"]
             return self._unknown(
                 "liquidity_lock",
                 ["LP_RATIO_UNKNOWN", f"LIQUIDITY_{issue}"],
+                observed=[f"liquidity_usd: {issue}"],
                 evidence=evidence,
             )
         evidence["liquidity_usd"] = liquidity
