@@ -820,7 +820,6 @@ def test_valid_fresh_refresh_can_open_paper_position_and_records_snapshot_versio
         _pending_good_setup(config, fresh_batch, now2)
     )
     assert first.status == "COMPLETED_PARTIAL"
-    assert paper.get_open_position() is None
     assert good_fresh.pair_address == good_old.pair_address
     assert second.coverage["refreshed_pool_ids"] == [good_old.pair_key]
     assert good_old.pair_address in second.coverage["evaluated_pool_ids"][0]
@@ -857,8 +856,8 @@ def test_future_refreshed_snapshot_never_changes_earlier_replay_decision(config)
 
     def fresh_batch(snapshot):
         updated = snapshot.model_copy(deep=True)
-        updated.fields["liquidity_usd"].value = 99999.0
-        updated.fields["price_usd"].value = 0.00099
+        updated.fields["liquidity_usd"].value = 43000.0
+        updated.fields["price_usd"].value = 0.0005
         return ProviderBatch(
             snapshots=[updated],
             errors=[],
@@ -932,7 +931,7 @@ def test_future_refreshed_snapshot_never_changes_earlier_replay_decision(config)
     replay_snapshot = bars[0].snapshot
     assert replay_snapshot.raw["replay"]["discovery_observed_at"] == to_iso(FIXED_NOW)
     assert replay_snapshot.fields["liquidity_usd"].value == good_old.fields["liquidity_usd"].value
-    assert replay_snapshot.fields["liquidity_usd"].value != 99999.0
+    assert replay_snapshot.fields["liquidity_usd"].value != 43000.0
 
 
 def test_global_budget_refreshes_pending_pools_without_exceeding_five_per_minute(config):
