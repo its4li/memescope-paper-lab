@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from memescope.config import _validate_https_base_url
 from memescope.models import FieldValue, TokenSnapshot, ensure_utc, to_iso
 from memescope.providers.base import ProviderBatch, ProviderError
 
@@ -54,7 +55,7 @@ class DexScreenerReadOnlyProvider:
         search_queries: list[str],
         chains: list[str],
     ):
-        self.base_url = base_url.rstrip("/")
+        self.base_url = _validate_https_base_url(base_url)
         self.timeout_seconds = timeout_seconds
         self.search_queries = search_queries
         self.chains = set(chains)

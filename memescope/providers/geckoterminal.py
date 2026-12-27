@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from memescope.config import GeckoTerminalConfig
+from memescope.config import GeckoTerminalConfig, _validate_https_base_url
 from memescope.models import FieldValue, TokenSnapshot, ensure_utc, parse_iso, to_iso
 from memescope.providers.base import ProviderBatch
 
@@ -94,7 +94,7 @@ class GeckoTerminalReadOnlyProvider:
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
     ):
         self.config = config
-        self.base_url = config.base_url.rstrip("/")
+        self.base_url = _validate_https_base_url(config.base_url)
         self.timeout_seconds = config.timeout_seconds
         self.planned_requests = config.planned_requests_per_fetch
         self.max_requests_per_minute = config.max_requests_per_minute

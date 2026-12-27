@@ -287,6 +287,8 @@ def baseline_report(
     base_fields: dict[str, Any] = {
         "method": "equal_weight_buy_and_hold_close_mark",
         "execution_quality": "close_mark_not_executable",
+        "comparable": comparable,
+        "comparison_status": comparison["status"],
         "cost_assumption": cost_assumption,
         "period": period,
         "eligible_pool_ids": eligible_pool_ids,

@@ -201,3 +201,24 @@ def test_env_base_url_validation_does_not_expose_credentials():
             }
         )
     assert secret not in str(exc.value)
+
+
+def test_providers_reject_mutated_credential_base_url_before_building_requests():
+    from memescope.providers.dexscreener import DexScreenerReadOnlyProvider
+    from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
+
+    secret = "direct-secret"
+    with pytest.raises(ValueError, match="userinfo") as exc:
+        DexScreenerReadOnlyProvider(
+            base_url=f"https://user:{secret}@api.dexscreener.com",
+            timeout_seconds=3.0,
+            search_queries=["SOL/USDC"],
+            chains=["solana"],
+        )
+    assert secret not in str(exc.value)
+
+    cfg = GeckoTerminalConfig(enabled=True)
+    cfg.base_url = f"https://user:{secret}@api.geckoterminal.com/api/v2"
+    with pytest.raises(ValueError, match="userinfo") as exc2:
+        GeckoTerminalReadOnlyProvider(cfg)
+    assert secret not in str(exc2.value)
