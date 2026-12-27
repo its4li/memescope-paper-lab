@@ -423,6 +423,7 @@ class Scanner:
             "excluded": 0,
             "returned_pool_ids": [],
             "evaluated_pool_ids": [],
+            "queued_pool_ids": [],
             "deferred_pool_ids": [],
             "excluded_pool_ids": [],
             "deferred_pools": [],
@@ -864,6 +865,7 @@ class Scanner:
                         "evaluated_from_current_returned": evaluated_from_current,
                         "evaluated_from_queue_backlog": len(evaluated_pool_ids) - evaluated_from_current,
                         "queued": len(pending_rows),
+                        "queued_pool_ids": [item["pool_id"] for item in deferred_pools],
                         "deferred": len(pending_rows),
                         "deferred_pool_ids": [item["pool_id"] for item in deferred_pools],
                         "deferred_pools": deferred_pools,
@@ -879,15 +881,18 @@ class Scanner:
                     partial_reasons.append("CANDIDATES_DEFERRED_TO_QUEUE")
                 if overflow_count > 0:
                     partial_reasons.append("PROVIDER_PAGE_OVERFLOW_EXCLUDED")
+                elif truncation_warning:
+                    partial_reasons.append("PROVIDER_PAGE_TRUNCATION_WARNING")
                 coverage["partial_reasons"] = partial_reasons
                 partial = bool(
                     pending_rows
                     or overflow_count > 0
+                    or truncation_warning
                     or (coverage["excluded"] > 0 and not errors)
                 )
                 if not batch.snapshots and not errors:
                     errors.append("NO_PAIRS_RETURNED")
-                    partial = bool(pending_rows or overflow_count > 0)
+                    partial = bool(pending_rows or overflow_count > 0 or truncation_warning)
                 if partial and errors:
                     status = "COMPLETED_PARTIAL_WITH_ERRORS"
                 elif partial:
