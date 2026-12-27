@@ -165,3 +165,96 @@ def test_wash_trade_is_labelled_as_heuristic_not_fact(engine, good, snapshots):
     assert flagged.status == "FAIL"
     assert any("not proof" in text.lower() for text in flagged.suspicion)
     assert heuristic.label == "REJECT"
+
+
+
+def _lp_factor(decision):
+    return next(item for item in decision.breakdown if item.factor == "liquidity_lock")
+
+
+@pytest.mark.parametrize(
+    ("field_name", "expected_reason"),
+    [
+        ("lp_locked_usd", "LP_LOCKED_USD_MISSING"),
+        ("lp_burned_usd", "LP_BURNED_USD_MISSING"),
+    ],
+)
+def test_lp_lock_requires_both_locked_and_burned_amounts(engine, good, field_name, expected_reason):
+    snapshot = clone(good)
+    snapshot.fields.pop(field_name)
+    decision = engine.assess(snapshot, FIXED_NOW)
+    factor = _lp_factor(decision)
+    assert decision.label == "HOLD_INSUFFICIENT_DATA"
+    assert factor.status == "UNKNOWN"
+    assert factor.points == 0
+    assert expected_reason in decision.reasons
+    assert field_name in decision.missing_critical
+    assert factor.evidence[field_name] is None
+    assert factor.evidence[f"{field_name}_status"] == "MISSING"
+    assert "secured_ratio" not in factor.evidence
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value", "expected_reason"),
+    [
+        ("lp_locked_usd", "not-a-number", "LP_LOCKED_USD_INVALID"),
+        ("lp_burned_usd", -1.0, "LP_BURNED_USD_INVALID"),
+        ("lp_locked_usd", None, "LP_LOCKED_USD_MISSING"),
+        ("lp_burned_usd", None, "LP_BURNED_USD_MISSING"),
+    ],
+)
+def test_malformed_or_missing_lp_amounts_are_unknown_not_zero(
+    engine, good, field_name, bad_value, expected_reason
+):
+    snapshot = clone(good)
+    snapshot.fields[field_name].value = bad_value
+    decision = engine.assess(snapshot, FIXED_NOW)
+    factor = _lp_factor(decision)
+    assert decision.label == "HOLD_INSUFFICIENT_DATA"
+    assert factor.status == "UNKNOWN"
+    assert expected_reason in decision.reasons
+    assert factor.evidence[field_name] is None
+    assert factor.evidence["lp_locked_usd"] is not None or field_name == "lp_locked_usd"
+    assert factor.evidence["lp_burned_usd"] is not None or field_name == "lp_burned_usd"
+    assert "secured_ratio" not in factor.evidence
+
+
+def test_zero_lp_amounts_are_valid_present_values_and_fail_ratio(engine, good):
+    snapshot = clone(good)
+    snapshot.fields["lp_locked_usd"].value = 0.0
+    snapshot.fields["lp_burned_usd"].value = 0.0
+    decision = engine.assess(snapshot, FIXED_NOW)
+    factor = _lp_factor(decision)
+    assert factor.status == "FAIL"
+    assert "LP_SECURED_BELOW_50_PCT" in decision.reasons
+    assert factor.evidence["lp_locked_usd"] == 0.0
+    assert factor.evidence["lp_burned_usd"] == 0.0
+    assert factor.evidence["secured_ratio"] == 0.0
+    assert decision.label == "REJECT"
+
+
+@pytest.mark.parametrize(
+    ("liquidity", "expected_status", "expected_reason"),
+    [
+        (0, "NON_POSITIVE", "LIQUIDITY_NON_POSITIVE"),
+        ("bad", "INVALID", "LIQUIDITY_INVALID"),
+        (None, "MISSING", "LIQUIDITY_MISSING"),
+    ],
+)
+def test_zero_invalid_or_missing_liquidity_keeps_lp_ratio_unknown(
+    engine, good, liquidity, expected_status, expected_reason
+):
+    snapshot = clone(good)
+    if liquidity is None:
+        snapshot.fields.pop("liquidity_usd")
+    else:
+        snapshot.fields["liquidity_usd"].value = liquidity
+    decision = engine.assess(snapshot, FIXED_NOW)
+    factor = _lp_factor(decision)
+    assert decision.label == "HOLD_INSUFFICIENT_DATA"
+    assert factor.status == "UNKNOWN"
+    assert "LP_RATIO_UNKNOWN" in factor.reasons
+    assert expected_reason in factor.reasons or expected_reason in decision.reasons
+    assert factor.evidence["liquidity_usd"] is None
+    assert factor.evidence["liquidity_usd_status"] == expected_status
+    assert "liquidity_usd" in decision.missing_critical

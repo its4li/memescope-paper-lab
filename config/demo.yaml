@@ -44,6 +44,14 @@ dexscreener:
   chains:
     - "solana"
 
+solana_rpc:
+  # Optional explicit, read-only Solana JSON-RPC getAccountInfo source for base
+  # mint/freeze authorities. No default endpoint is assumed; enabling requires
+  # an explicit URL. No API key, auth header, or retries are sent.
+  enabled: false
+  url: ""
+  timeout_seconds: 10
+
 app:
   name: "MemeScope Paper Lab"
   environment: "local"
@@ -54,7 +62,7 @@ app:
   allow_remote_bind: false
   utc_timestamps: true
   ui_locale: "fa-IR"
-  max_tokens_per_scan: 20
+  max_tokens_per_scan: 12
   max_queue_size: 200
   scan_interval_seconds: 60
   max_requests_per_minute: 30

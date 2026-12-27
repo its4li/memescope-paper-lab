@@ -243,23 +243,53 @@ class RiskEngine:
                 evidence=evidence,
             )
 
-        ok_locked, locked_raw, _ = self._read(snapshot, "lp_locked_usd", now, critical=False, issues=issues)
-        ok_burned, burned_raw, _ = self._read(snapshot, "lp_burned_usd", now, critical=False, issues=issues)
-        if not ok_locked and not ok_burned:
-            issues.setdefault("lp_locked_usd", "MISSING")
-            return self._unknown("liquidity_lock", ["LP_SECURED_AMOUNT_UNKNOWN"], evidence=evidence)
-        locked = _finite(locked_raw) if ok_locked else 0.0
-        burned = _finite(burned_raw) if ok_burned else 0.0
-        if locked is None or burned is None or locked < 0 or burned < 0:
-            issues.setdefault("lp_locked_usd", "INVALID")
-            return self._unknown("liquidity_lock", ["LP_SECURED_AMOUNT_INVALID"], evidence=evidence)
+        ok_locked, locked_raw, locked_issue = self._read(
+            snapshot, "lp_locked_usd", now, critical=False, issues=issues
+        )
+        ok_burned, burned_raw, burned_issue = self._read(
+            snapshot, "lp_burned_usd", now, critical=False, issues=issues
+        )
+        locked = _finite(locked_raw) if ok_locked else None
+        burned = _finite(burned_raw) if ok_burned else None
+        amount_reasons: list[str] = []
+        if not ok_locked or locked is None or locked < 0:
+            issue = locked_issue or ("INVALID" if ok_locked else "MISSING")
+            issues.setdefault("lp_locked_usd", issue)
+            amount_reasons.append(f"LP_LOCKED_USD_{issue}")
+            evidence["lp_locked_usd"] = None
+            evidence["lp_locked_usd_status"] = issue
+        else:
+            evidence["lp_locked_usd"] = locked
+            evidence["lp_locked_usd_status"] = "OK"
+        if not ok_burned or burned is None or burned < 0:
+            issue = burned_issue or ("INVALID" if ok_burned else "MISSING")
+            issues.setdefault("lp_burned_usd", issue)
+            amount_reasons.append(f"LP_BURNED_USD_{issue}")
+            evidence["lp_burned_usd"] = None
+            evidence["lp_burned_usd_status"] = issue
+        else:
+            evidence["lp_burned_usd"] = burned
+            evidence["lp_burned_usd_status"] = "OK"
+        if amount_reasons:
+            return self._unknown("liquidity_lock", amount_reasons, evidence=evidence)
+        assert locked is not None and burned is not None
 
-        ok_liq, liq_raw, _ = self._read(snapshot, "liquidity_usd", now, critical=True, issues=issues)
+        ok_liq, liq_raw, liq_issue = self._read(snapshot, "liquidity_usd", now, critical=True, issues=issues)
         liquidity = _finite(liq_raw) if ok_liq else None
-        if liquidity is None or liquidity <= 0:
-            if ok_liq:
-                issues.setdefault("liquidity_usd", "INVALID")
-            return self._unknown("liquidity_lock", ["LP_RATIO_UNKNOWN"], evidence=evidence)
+        if not ok_liq or liquidity is None or liquidity <= 0:
+            issue = liq_issue or ("NON_POSITIVE" if liquidity is not None else ("INVALID" if ok_liq else "MISSING"))
+            if ok_liq and liquidity is None:
+                issue = "INVALID"
+            issues.setdefault("liquidity_usd", issue)
+            evidence["liquidity_usd"] = None
+            evidence["liquidity_usd_status"] = issue
+            return self._unknown(
+                "liquidity_lock",
+                ["LP_RATIO_UNKNOWN", f"LIQUIDITY_{issue}"],
+                evidence=evidence,
+            )
+        evidence["liquidity_usd"] = liquidity
+        evidence["liquidity_usd_status"] = "OK"
 
         secured = locked + burned
         ratio = min(1.0, secured / liquidity)

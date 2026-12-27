@@ -316,7 +316,7 @@ def _gecko_handler_for_pools(pools, payload, calls, *, fail_first_ohlcv: bool = 
     return handler
 
 
-def test_twenty_pool_response_is_fully_evaluated_without_truncation(config):
+def test_default_twelve_cap_evaluates_twelve_and_queues_rest_without_loss(config):
     from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
     from tests.test_geckoterminal import gecko_config
 
@@ -329,31 +329,34 @@ def test_twenty_pool_response_is_fully_evaluated_without_truncation(config):
         ),
     )
     db, paper, scanner = build_scanner(config, provider=provider)
-    assert config.app.max_tokens_per_scan == 20
+    assert config.app.max_tokens_per_scan == 12
     outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
-    assert outcome.status == "COMPLETED"
+    assert outcome.status == "COMPLETED_PARTIAL"
     assert outcome.errors == []
-    assert outcome.tokens_seen == 20
+    assert outcome.tokens_seen == 12
     coverage = outcome.coverage
     assert coverage["returned"] == 20
-    assert coverage["evaluated"] == 20
-    assert coverage["queued"] == 0
-    assert coverage["deferred"] == 0
+    assert coverage["evaluated"] == 12
+    assert coverage["queued"] == 8
+    assert coverage["deferred"] == 8
     assert coverage["excluded"] == 0
-    assert coverage["complete"] is True
+    assert coverage["complete"] is False
+    assert "CANDIDATES_DEFERRED_TO_QUEUE" in coverage["partial_reasons"]
     expected_ids = {f"solana:{pool['data']['attributes']['address']}" for pool in pools}
     assert set(coverage["returned_pool_ids"]) == expected_ids
-    assert set(coverage["evaluated_pool_ids"]) == expected_ids
+    assert set(coverage["evaluated_pool_ids"]) | set(coverage["deferred_pool_ids"]) == expected_ids
+    assert set(coverage["evaluated_pool_ids"]).isdisjoint(coverage["deferred_pool_ids"])
     assert db.fetchone("SELECT COUNT(*) AS c FROM snapshots")["c"] == 20
-    assert db.fetchone("SELECT COUNT(*) AS c FROM assessments")["c"] == 20
+    assert db.fetchone("SELECT COUNT(*) AS c FROM assessments")["c"] == 12
     assert db.fetchone("SELECT COUNT(*) AS c FROM pool_discovery")["c"] == 20
+    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_evaluation_queue WHERE status = 'PENDING'")["c"] == 8
     assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] == 4
     assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] <= provider.max_requests_per_minute <= 5
     assert sum(path.endswith("/new_pools") for path in calls) == 1
     serialized = outcome.serializable()
     assert serialized["coverage"]["returned"] == 20
     assert serialized["returned"] == 20
-    assert serialized["evaluated"] == 20
+    assert serialized["evaluated"] == 12
     assert paper.reconcile()["ok"] is True
 
 
@@ -427,9 +430,9 @@ def test_page_overflow_is_queued_and_reported_partial(config):
     assert outcome.status == "COMPLETED_PARTIAL"
     assert outcome.errors == []
     assert coverage["returned"] == 25
-    assert coverage["evaluated"] == 20
-    assert coverage["queued"] == 5
-    assert coverage["deferred"] == 5
+    assert coverage["evaluated"] == 12
+    assert coverage["queued"] == 13
+    assert coverage["deferred"] == 13
     assert coverage["excluded"] == 0
     assert coverage["page_overflow"] == 5
     assert coverage["complete"] is False
@@ -439,11 +442,11 @@ def test_page_overflow_is_queued_and_reported_partial(config):
     assert set(coverage["returned_pool_ids"]) == expected_ids
     assert set(coverage["evaluated_pool_ids"]) | set(coverage["deferred_pool_ids"]) == expected_ids
     assert set(coverage["evaluated_pool_ids"]).isdisjoint(coverage["deferred_pool_ids"])
-    assert len(coverage["deferred_pool_ids"]) == 5
+    assert len(coverage["deferred_pool_ids"]) == 13
     assert all(item["reason"] == "EVALUATION_CAP_DEFERRED" for item in coverage["deferred_pools"])
     assert db.fetchone("SELECT COUNT(*) AS c FROM snapshots")["c"] == 25
-    assert db.fetchone("SELECT COUNT(*) AS c FROM assessments")["c"] == 20
-    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_evaluation_queue WHERE status = 'PENDING'")["c"] == 5
+    assert db.fetchone("SELECT COUNT(*) AS c FROM assessments")["c"] == 12
+    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_evaluation_queue WHERE status = 'PENDING'")["c"] == 13
     assert db.fetchone("SELECT COUNT(*) AS c FROM pool_evaluation_queue")["c"] == 25
     assert paper.reconcile()["ok"] is True
 
@@ -491,6 +494,7 @@ def test_global_request_budget_covers_ohlcv_retries(config):
     from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
     from tests.test_geckoterminal import gecko_config
 
+    config.app.max_tokens_per_scan = 20
     pools, payload = _many_pools_payload(20)
     calls: list[str] = []
 
@@ -938,6 +942,7 @@ def test_global_budget_refreshes_pending_pools_without_exceeding_five_per_minute
     from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
     from tests.test_geckoterminal import gecko_config, make_pool, new_pools_payload
 
+    config.app.max_tokens_per_scan = 20
     # Scan 1 returns 25 pools (more than the documented 20), cap 20 -> 5 pending.
     pools, payload_25 = _many_pools_payload(25)
     expected_ids = {f"solana:{pool['data']['attributes']['address']}" for pool in pools}

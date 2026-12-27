@@ -16,6 +16,11 @@ from memescope.models import RiskDecision, TokenSnapshot, ensure_utc, parse_iso,
 from memescope.paper import PaperEngine
 from memescope.providers.base import MarketDataProvider, ProviderBatch, ProviderError
 from memescope.risk import RiskEngine
+from memescope.solana_mint import (
+    SolanaRpcGetAccountInfoSource,
+    apply_mint_account_evidence,
+    fetch_mint_account_info,
+)
 
 logger = logging.getLogger("memescope.scanner")
 
@@ -78,12 +83,24 @@ class Scanner:
         provider: MarketDataProvider,
         risk: RiskEngine,
         paper: PaperEngine,
+        mint_account_source: Any | None = None,
+        smoke_mode: bool = False,
     ):
         self.db = db
         self.config = config
         self.provider = provider
         self.risk = risk
         self.paper = paper
+        self.smoke_mode = bool(smoke_mode)
+        if mint_account_source is not None:
+            self.mint_account_source = mint_account_source
+        elif config.solana_rpc.enabled:
+            self.mint_account_source = SolanaRpcGetAccountInfoSource(
+                config.solana_rpc.url,
+                timeout_seconds=config.solana_rpc.timeout_seconds,
+            )
+        else:
+            self.mint_account_source = None
         self._owner = f"{id(self)}:{uuid.uuid4().hex}"
 
     def _lease_ttl_seconds(self) -> int:
@@ -473,6 +490,8 @@ class Scanner:
             "refresh_failures": [],
             "refresh_deferred_pool_ids": [],
             "refresh_deferred": 0,
+            "smoke_no_refresh_pool_ids": [],
+            "smoke_no_refresh": 0,
             "partial_reasons": [],
             "warnings": [],
             "complete": False,
@@ -621,6 +640,7 @@ class Scanner:
         fresh_keys: set[str],
         refresh_supported: bool,
         refresh_slots: int,
+        include_non_fresh: bool = True,
     ) -> tuple[list[Any], list[str], list[str]]:
         if max_items <= 0 or not pending_rows:
             return [], [], []
@@ -646,6 +666,8 @@ class Scanner:
             if key in fresh_keys:
                 selected.append(row)
                 continue
+            if not include_non_fresh:
+                continue
             if refresh_supported:
                 if slots > 0:
                     selected.append(row)
@@ -656,6 +678,21 @@ class Scanner:
                 continue
             selected.append(row)
         return selected, refresh_needed, refresh_deferred
+
+    async def _enrich_snapshot_authorities(
+        self,
+        snapshot: TokenSnapshot,
+        now: datetime,
+        cache: dict[str, Any],
+    ) -> TokenSnapshot:
+        if self.mint_account_source is None:
+            return snapshot
+        address = snapshot.token_address
+        if address not in cache:
+            cache[address] = await fetch_mint_account_info(
+                self.mint_account_source, address, now
+            )
+        return apply_mint_account_evidence(snapshot, cache[address], now)
 
     @staticmethod
     def _refresh_failure_decision(
@@ -696,6 +733,7 @@ class Scanner:
         raw_stored = 0
         ohlcv_stored = 0
         coverage = self._empty_coverage()
+        authority_cache: dict[str, Any] = {}
 
         try:
             self._mark_orphans(now)
@@ -850,7 +888,11 @@ class Scanner:
 
                 current_versions: dict[str, tuple[int, TokenSnapshot]] = {}
                 current_failures: dict[str, str] = {}
-                for snapshot in current_snapshots:
+                for snapshot_index in range(len(current_snapshots)):
+                    snapshot = await self._enrich_snapshot_authorities(
+                        current_snapshots[snapshot_index], now, authority_cache
+                    )
+                    current_snapshots[snapshot_index] = snapshot
                     try:
                         with self.db.transaction(immediate=True) as conn:
                             self._record_pool_discovery(conn, snapshot, scan_id, now)
@@ -887,7 +929,9 @@ class Scanner:
                     if opened_before is not None
                     else None
                 )
-                refresh_supported = callable(getattr(self.provider, "refresh_pools", None))
+                refresh_supported = (
+                    False if self.smoke_mode else callable(getattr(self.provider, "refresh_pools", None))
+                )
                 refresh_slots = self._available_request_slots(now) if refresh_supported else 0
                 selected_rows, refresh_requested_keys, refresh_deferred_keys = self._select_queue_rows(
                     self._pending_queue_rows(),
@@ -896,10 +940,11 @@ class Scanner:
                     fresh_keys=set(current_versions.keys()),
                     refresh_supported=refresh_supported,
                     refresh_slots=refresh_slots,
+                    include_non_fresh=not self.smoke_mode,
                 )
                 refreshed_versions: dict[str, tuple[int, TokenSnapshot]] = {}
                 refresh_failures: dict[str, str] = {}
-                if not refresh_supported:
+                if not refresh_supported and not self.smoke_mode:
                     for row in selected_rows:
                         key = f"{row['chain']}:{row['pool_address']}"
                         if key not in current_versions:
@@ -992,6 +1037,9 @@ class Scanner:
                             if refreshed.token_address != str(row["token_address"]):
                                 refresh_failures[key] = "REFRESH_TOKEN_MISMATCH"
                                 continue
+                            refreshed = await self._enrich_snapshot_authorities(
+                                refreshed, now, authority_cache
+                            )
                             try:
                                 with self.db.transaction(immediate=True) as conn:
                                     self._record_pool_discovery(conn, refreshed, scan_id, now)
@@ -1079,6 +1127,9 @@ class Scanner:
                         decision_mode = (
                             "REFRESH_FAILED_FALLBACK" if failure_reason else "STORED_FALLBACK"
                         )
+                        snapshot = await self._enrich_snapshot_authorities(
+                            snapshot, now, authority_cache
+                        )
                         try:
                             with self.db.transaction(immediate=True) as conn:
                                 snapshot_id = self._insert_snapshot_version(conn, scan_id, snapshot)
@@ -1165,11 +1216,12 @@ class Scanner:
                 deferred_pools: list[dict[str, Any]] = []
                 for pending in pending_rows:
                     pending_key = f"{pending['chain']}:{pending['pool_address']}"
-                    reason = (
-                        "REFRESH_RATE_BUDGET_DEFERRED"
-                        if pending_key in refresh_deferred_set
-                        else "EVALUATION_CAP_DEFERRED"
-                    )
+                    if pending_key in refresh_deferred_set:
+                        reason = "REFRESH_RATE_BUDGET_DEFERRED"
+                    elif self.smoke_mode and pending_key not in current_versions:
+                        reason = "SMOKE_NO_PENDING_REFRESH"
+                    else:
+                        reason = "EVALUATION_CAP_DEFERRED"
                     pending_reason_by_id[int(pending["id"])] = reason
                     deferred_pools.append(
                         {
@@ -1194,6 +1246,10 @@ class Scanner:
                 refresh_deferred_pending = [
                     item["pool_id"] for item in deferred_pools
                     if item["reason"] == "REFRESH_RATE_BUDGET_DEFERRED"
+                ]
+                smoke_no_refresh_pending = [
+                    item["pool_id"] for item in deferred_pools
+                    if item["reason"] == "SMOKE_NO_PENDING_REFRESH"
                 ]
                 current_pool_ids = {snapshot.pair_key for snapshot in current_snapshots}
                 evaluated_from_current = sum(
@@ -1226,6 +1282,8 @@ class Scanner:
                         "refresh_failures": refresh_failure_rows,
                         "refresh_deferred_pool_ids": refresh_deferred_pending,
                         "refresh_deferred": len(refresh_deferred_pending),
+                        "smoke_no_refresh_pool_ids": smoke_no_refresh_pending,
+                        "smoke_no_refresh": len(smoke_no_refresh_pending),
                     }
                 )
                 partial_reasons: list[str] = []
@@ -1233,6 +1291,8 @@ class Scanner:
                     partial_reasons.append("CANDIDATES_DEFERRED_TO_QUEUE")
                 if refresh_deferred_pending:
                     partial_reasons.append("REFRESH_RATE_BUDGET_DEFERRED")
+                if smoke_no_refresh_pending:
+                    partial_reasons.append("SMOKE_NO_PENDING_REFRESH")
                 if overflow_count > 0:
                     partial_reasons.append("PROVIDER_PAGE_OVERFLOW_QUEUED")
                 elif truncation_warning:

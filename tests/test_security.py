@@ -48,7 +48,6 @@ FORBIDDEN_SUBSTRINGS = (
     "mnemonic",
     "secret_key",
     "solana.rpc",
-    "solana_rpc",
     "jupiter",
     "raydium_sdk",
     "pump.fun",

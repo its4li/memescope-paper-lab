@@ -86,15 +86,17 @@ python -m memescope --host 127.0.0.1
 python -m memescope.smoke
 ```
 
-This performs at most **one** public GET to
+This performs exactly **one** public GET to
 `https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1&include=base_token,quote_token`
-with no API key and no auth headers, no pagination loop, no retry loop (`max_retries=0`), and no OHLCV
-call in smoke mode. It validates the persisted observation through the existing scanner path and prints a
-compact JSON summary containing provider, chain, retrieval time in UTC, number of pools returned by the
-provider and recorded after canonical dedupe, pool identifiers, local/provider data timestamps, required-
-field present/fresh flags, raw response status/hash summary, risk labels, paper reconciliation state,
-current request budget, and the coverage limitation (`latest pools returned by provider`, first page only,
-up to 20 pools, recent 48h window; not complete Solana coverage).
+with no API key and no auth headers, no pagination loop, no retry loop, no OHLCV call and no pending-pool
+refresh in smoke mode — including when an injected GeckoTerminal provider has retries or OHLCV enabled in
+its normal configuration. It validates the persisted observation through the existing scanner path and
+prints a compact JSON summary using the real database schema: provider/chain/timestamps, reported/returned
+counts, per-pool status (evaluated, queued/deferred, or excluded), score and threshold, risk label/reason
+codes, missing critical fields, queue/defer or exclusion reason, associated provider errors, raw-response
+status/hash summary, evaluation/queued/excluded counts, paper order and paper position counts,
+reconciliation state, request budget, and the coverage limitation (`latest pools returned by provider`,
+first page only, up to 20 pools, recent 48h window; not complete Solana coverage).
 
 - Default audit DB: `data/memescope-smoke.db` (separate from forward paper data; pass `--db PATH` to use
   another database, including `data/memescope.db` to feed the dashboard/paper workflow).
@@ -147,11 +149,13 @@ pools, duplicate pools, page/limit caps, malformed/future OHLCV candles), raw-re
 math, chronological segments, marked-to-market drawdown, exposure, and evidence-viability thresholds. New
 offline tests cover the one-shot smoke summary, live-vs-synthetic labeling, missing/invalid fields,
 malformed JSON, timeouts, 429 without retry, duplicate pools, UTC timestamps, clean bounded-collection stop,
-provider request-limit enforcement, provider status fields, full 20-pool page processing, configured-cap
+provider request-limit enforcement, provider status fields, default 12-pool cap queueing, configured-cap
 queue rotation, oversized-page overflow queueing, bounded queue-limit exclusions, pending-pool refresh via
 the documented pool-by-address endpoint, failed/stale refresh fail-closed paper rules, snapshot-version
-history and replay isolation, and global request-budget coverage across new_pools + pending refreshes +
-multiple OHLCV endpoints and retries without making network calls.
+history and replay isolation, single-GET smoke behavior with pre-populated deferred queues, per-pool smoke
+reports, LP amount fail-closed rules, SPL mint account parsing and read-only RPC authority evidence, and
+global request-budget coverage across new_pools + pending refreshes + multiple OHLCV endpoints and retries
+without making network calls.
 
 ## Architecture
 
@@ -289,23 +293,24 @@ Implemented adapter behavior (no API key, no sign-up, read-only GET only):
 - **Refresh/pacing and queue rotation:** `refresh_seconds: 120` is the minimum background scan interval in
   GeckoTerminal mode (`effective_scan_interval_seconds = max(app.scan_interval_seconds, refresh_seconds)`).
   Manual scans are still subject to the persistent per-minute request budget.
-  `max_tokens_per_scan` defaults to 20 so a full documented `new_pools` page is evaluated without truncation.
-  Oversized provider responses are mapped defensively rather than silently dropped; every returned pool is
-  evaluated, durably queued/deferred, or explicitly excluded with a stable pool ID and reason. The queue is
-  bounded by `app.max_queue_size` (default 200); if capacity is full, excess candidates are reported as
-  excluded with `QUEUE_LIMIT_EXCEEDED` instead of growing the queue without bound or dropping them silently.
-  Deferred pools rotate FIFO across later scans without extra discovery calls or duplicate queue rows.
-  When a pending pool is selected and is not present in the current `new_pools` response, the adapter
-  refreshes it through the documented keyless pool-by-address endpoint
+  `max_tokens_per_scan` defaults to 12. Pools beyond the evaluation cap are not discarded: every returned
+  pool is evaluated, durably queued/deferred, or explicitly excluded with a stable pool ID and reason, and
+  oversized provider responses are mapped defensively rather than silently dropped. The queue is bounded by
+  `app.max_queue_size` (default 200); if capacity is full, excess candidates are reported as excluded with
+  `QUEUE_LIMIT_EXCEEDED` instead of growing the queue without bound or dropping them silently. Deferred pools
+  rotate FIFO across later scans without extra discovery calls or duplicate queue rows. When a pending pool
+  is selected and is not present in the current `new_pools` response, the adapter refreshes it through the
+  documented keyless pool-by-address endpoint
   (`GET /networks/{network}/pools/{address}?include=base_token,quote_token`) within the same global
-  request/minute budget. If the budget cannot refresh every selected pending pool, the remainder stays
-  queued with `REFRESH_RATE_BUDGET_DEFERRED`; failed refreshes fail closed to HOLD/REJECT with an explicit
-  reason and cannot open a paper position from stale evidence. Every new observation is appended as a new
-  snapshot version (old rows are never overwritten), while `first_seen_at` stays immutable and replay only
-  uses snapshots available at or before each decision time. Scan results include `coverage` counts and IDs
-  for `returned`, `evaluated`, `queued`/`deferred`, and `excluded`, plus refresh/decision snapshot-version
-  records; a scan with deferred, refresh-failed, queue-limited, or overflow candidates is
-  `COMPLETED_PARTIAL` (or `COMPLETED_PARTIAL_WITH_ERRORS`) rather than `COMPLETED`.
+  request/minute budget; the shared ceiling remains 5 requests/minute across discovery, pending refresh,
+  OHLCV and retries. If the budget cannot refresh every selected pending pool, the remainder stays queued
+  with `REFRESH_RATE_BUDGET_DEFERRED`; failed refreshes fail closed to HOLD/REJECT with an explicit reason
+  and cannot open a paper position from stale evidence. Every new observation is appended as a new snapshot
+  version (old rows are never overwritten), while `first_seen_at` stays immutable and replay only uses
+  snapshots available at or before each decision time. Scan results include `coverage` counts and IDs for
+  `returned`, `evaluated`, `queued`/`deferred`, and `excluded`, plus refresh/decision snapshot-version
+  records; a scan with deferred, refresh-failed, queue-limited, or overflow candidates is `COMPLETED_PARTIAL`
+  (or `COMPLETED_PARTIAL_WITH_ERRORS`) rather than `COMPLETED`.
 - **Retries:** timeouts/network errors, HTTP 429 and 5xx are retried at most `max_retries` times with
   exponential backoff (`retry_backoff_seconds × 2^attempt`). A numeric `Retry-After` on 429 raises the
   delay, capped at 10 seconds. 4xx (other than 429) and malformed JSON are not retried. Failures are
@@ -313,13 +318,19 @@ Implemented adapter behavior (no API key, no sign-up, read-only GET only):
 - **Discovery fields mapped:** `price_usd` (base_token_price_usd), `liquidity_usd` (reserve_in_usd),
   `volume_24h_usd`, `buys_24h`, `sells_24h`, `pair_created_at` (pool_created_at). Base/quote token
   identities come from the documented `include=base_token,quote_token` data. Everything else is missing.
-- **Fail-closed consequence:** GeckoTerminal `new_pools` does not provide mint/freeze authority evidence,
-  verifiable LP lock/burn, top-10 holder concentration, unique-wallet counts, wash-trade repeat ratios,
-  or estimated $1k price impact. Those critical fields stay absent, so the deterministic risk engine marks
-  real GeckoTerminal pools `HOLD_INSUFFICIENT_DATA` and opens no forward paper trade. That is intentional:
-  no critical value is guessed. The adapter/evaluation pipeline is ready for a future verified enrichment
-  source; today a real-data forward run normally reports `not_enough_evidence_to_assess_profitability`
-  with `DISCOVERED_POOLS_HELD_ON_MISSING_OR_UNVERIFIED_CRITICAL_DATA`.
+- **Fail-closed consequence:** GeckoTerminal `new_pools` does not provide verifiable LP lock/burn,
+  top-10 holder concentration, unique-wallet counts, wash-trade repeat ratios, or estimated $1k price
+  impact. Those critical fields stay absent, so the deterministic risk engine marks real GeckoTerminal
+  pools `HOLD_INSUFFICIENT_DATA` and opens no forward paper trade unless additional verified evidence is
+  wired. That is intentional: no critical value is guessed.
+- **Optional SPL mint/freeze authority evidence:** `memescope/solana_mint.py` contains a pure-Python SPL
+  mint account parser and a replaceable read-only `getAccountInfo` source. RPC is disabled by default with
+  no default endpoint: enabling `solana_rpc` requires an explicit HTTPS `url`; requests use one POST with
+  no API key/auth header and no retries. The parser validates owner program, 82-byte SPL layout, option
+  tags/pubkey consistency and initialization; Token-2022 accounts with any unreviewed TLV extension remain
+  UNKNOWN/HOLD with explicit evidence instead of claiming extension safety. Fresh snapshots, pending-pool
+  refreshes and stale fallback snapshots receive authority fields with source/hash/slot provenance;
+  RPC errors, malformed accounts or unverified data leave authorities UNVERIFIED/MISSING and fail closed.
 - **Attribution:** optional live mode displays `Powered by CoinGecko` in the UI footer; README and raw
   provenance link `https://docs.coingecko.com/docs/keyless-public-api`.
 
@@ -400,7 +411,7 @@ Nine weighted factors (demo weights sum to 100):
 | Factor | Weight | Fails closed when |
 | --- | --- | --- |
 | `authorities` (mint/freeze) | 20 | Field missing/unverified/stale, or active authority |
-| `liquidity_lock` (verifiable LP lock/burn) | 15 | Lock status unverifiable or secured ratio too low |
+| `liquidity_lock` (verifiable LP lock/burn) | 15 | Lock status unverifiable, either `lp_locked_usd` or `lp_burned_usd` missing/invalid, or secured ratio too low |
 | `holder_concentration` (top-10 / top-1) | 15 | Missing/invalid or above configured limits |
 | `pool_depth_impact` (liquidity + estimated impact) | 15 | Missing, below minimum liquidity, or above max impact |
 | `pair_age` | 10 | Missing/invalid creation time or pair too new |
@@ -414,7 +425,10 @@ missing/stale/unverified critical field forces at least `HOLD_INSUFFICIENT_DATA`
 blocking factor. The score is sum-based (0–100) and is never presented as a probability or safety guarantee.
 `developer_history` is deliberately the one non-blocking factor: unverified creator linkage earns zero
 points, stays `UNKNOWN`, and never forces `HOLD` because the tool must not treat absence of evidence as an
-accusation. Its reason code is visible in every breakdown.
+accusation. Its reason code is visible in every breakdown. When `lp_lock_verifiable=true`, both
+`lp_locked_usd` and `lp_burned_usd` must be present and valid before the LP ratio is computed; a missing or
+invalid amount stays UNKNOWN/HOLD, is named with its status in the factor evidence, and is never replaced
+with zero.
 
 ## Paper trading assumptions
 
@@ -539,5 +553,10 @@ closed-trades-only drawdown is kept alongside it under `closed_trades_only_max_d
 - Provider status in the dashboard/API shows last success, last error, latest observation, record counts,
   source freshness, and a `LIVE_PROVIDER_DATA` vs `SYNTHETIC_FIXTURE` label; it never turns synthetic
   fixtures into live evidence.
+- Solana RPC authority enrichment is optional and disabled by default with no default endpoint; it makes a
+  single read-only `getAccountInfo` POST per mint with no auth header/retry. Token-2022 accounts with any
+  unreviewed TLV extension remain UNKNOWN/HOLD, and RPC errors never become tradeable evidence.
+- The default per-scan evaluation cap is 12; a full 20-pool `new_pools` page defers the remainder to the
+  bounded queue for later scans rather than truncating or dropping it.
 - The app has no authentication layer; non-loopback binding is refused, not exposed.
 - No LLM, wallet, private key, exchange credential, or live execution path exists.

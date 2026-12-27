@@ -49,7 +49,7 @@ def redact_error(value: Any, *, limit: int = 300) -> str:
 
 
 def build_one_shot_config(config: Config) -> Config:
-    """One new_pools GET only: no retries, no OHLCV call, no pagination loop."""
+    """One new_pools GET only: no retries, no OHLCV call, no pending refresh."""
 
     smoke = config.model_copy(deep=True)
     one_shot = config.geckoterminal.model_copy(
@@ -57,9 +57,6 @@ def build_one_shot_config(config: Config) -> Config:
     )
     smoke.data_mode = "geckoterminal"
     smoke.geckoterminal = one_shot
-    smoke.app.max_tokens_per_scan = max(
-        int(smoke.app.max_tokens_per_scan), int(one_shot.max_pools_per_page)
-    )
     return smoke
 
 
@@ -74,6 +71,19 @@ def _raw_pool_count(raw_rows: list[dict[str, Any]]) -> int | None:
         data = payload.get("data") if isinstance(payload, dict) else None
         return len(data) if isinstance(data, list) else None
     return None
+
+
+def _unique_strings(values: list[Any], *, limit: int = 300) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for value in values:
+        if value is None:
+            continue
+        text = redact_error(value, limit=limit)
+        if text and text not in seen:
+            seen.add(text)
+            result.append(text)
+    return result
 
 
 def build_smoke_summary(
@@ -92,15 +102,31 @@ def build_smoke_summary(
         if outcome.scan_id is not None
         else None
     )
+    scan_meta = json_loads(scan_row["meta_json"], {}) if scan_row is not None else {}
+    if not isinstance(scan_meta, dict):
+        scan_meta = {}
+    coverage = (
+        scan_meta.get("coverage")
+        if isinstance(scan_meta.get("coverage"), dict)
+        else outcome.coverage
+        if isinstance(getattr(outcome, "coverage", None), dict)
+        else {}
+    )
+    coverage = coverage or {}
     raw_rows: list[dict[str, Any]] = []
     snapshots_rows: list[Any] = []
-    assessments_by_pair: dict[str, Any] = {}
+    assessment_rows: list[dict[str, Any]] = []
+    queue_rows: list[dict[str, Any]] = []
+    order_rows: list[dict[str, Any]] = []
+    position_rows: list[dict[str, Any]] = []
+    open_position_count = 0
     if outcome.scan_id is not None:
         raw_rows = [
             dict(row)
             for row in db.fetchall(
                 """
-                SELECT kind, endpoint, fetched_at, status_code, sha256, body_text, error, synthetic
+                SELECT provider, kind, endpoint, source_url, fetched_at, status_code,
+                       sha256, body_text, error, synthetic
                 FROM provider_raw_responses WHERE scan_id = ? ORDER BY id ASC
                 """,
                 (outcome.scan_id,),
@@ -116,31 +142,159 @@ def build_smoke_summary(
             """,
             (outcome.scan_id,),
         )
-        for row in db.fetchall(
-            """
-            SELECT pair_address, label, missing_critical_json, reasons_json
-            FROM assessments WHERE scan_id = ? ORDER BY id ASC
-            """,
-            (outcome.scan_id,),
-        ):
-            assessments_by_pair[str(row["pair_address"])] = row
-
-    pools: list[dict[str, Any]] = []
-    for row in snapshots_rows:
-        try:
-            snapshot = TokenSnapshot.model_validate(json_loads(row["payload_json"], {}))
-        except Exception:
-            same = row["pair_address"]
-            pools.append(
-                {
-                    "pool_id": f"{row['chain']}:{same}",
-                    "pool_address": same,
-                    "token_address": row["token_address"],
-                    "symbol": row["symbol"],
-                    "parse_error": "STORED_SNAPSHOT_INVALID",
-                }
+        assessment_rows = [
+            dict(row)
+            for row in db.fetchall(
+                """
+                SELECT id, snapshot_id, chain, token_address, pair_address, symbol,
+                       assessed_at, score, label, data_age_seconds,
+                       reasons_json, missing_critical_json
+                FROM assessments WHERE scan_id = ? ORDER BY id ASC
+                """,
+                (outcome.scan_id,),
             )
-            continue
+        ]
+        provider_name = str(outcome.provider or getattr(provider, "name", ""))
+        synthetic_flag = 1 if bool(outcome.synthetic) else 0
+        queue_rows = [
+            dict(row)
+            for row in db.fetchall(
+                """
+                SELECT * FROM pool_evaluation_queue
+                WHERE provider = ? AND synthetic = ?
+                  AND (status = 'PENDING' OR evaluated_scan_id = ?)
+                ORDER BY queued_at ASC, id ASC
+                """,
+                (provider_name, synthetic_flag, outcome.scan_id),
+            )
+        ]
+        order_rows = [
+            dict(row)
+            for row in db.fetchall(
+                """
+                SELECT DISTINCT o.* FROM orders o
+                WHERE o.created_at = ?
+                   OR o.snapshot_id IN (SELECT id FROM snapshots WHERE scan_id = ?)
+                ORDER BY o.id ASC
+                """,
+                (to_iso(now), outcome.scan_id),
+            )
+        ]
+        position_rows = [
+            dict(row)
+            for row in db.fetchall(
+                """
+                SELECT DISTINCT p.* FROM positions p
+                WHERE p.opened_at = ?
+                   OR p.entry_snapshot_id IN (SELECT id FROM snapshots WHERE scan_id = ?)
+                ORDER BY p.id ASC
+                """,
+                (to_iso(now), outcome.scan_id),
+            )
+        ]
+        open_row = db.fetchone("SELECT COUNT(*) AS c FROM positions WHERE status = 'OPEN'")
+        open_position_count = int(open_row["c"]) if open_row is not None else 0
+
+    outcome_errors = [redact_error(item) for item in (outcome.errors or [])]
+    scan_error_chunks = [
+        chunk for chunk in str(scan_row["error"] or "").split(" | ") if chunk
+    ] if scan_row is not None else []
+    provider_errors = _unique_strings(
+        list(scan_meta.get("provider_errors") or []) + scan_error_chunks + outcome_errors
+    )
+    for raw in raw_rows:
+        if raw.get("error"):
+            provider_errors = _unique_strings(
+                provider_errors
+                + [f"raw {raw.get('kind')}:{raw.get('status_code')}:{raw.get('error')}"]
+            )
+
+    decision_by_pool: dict[str, dict[str, Any]] = {}
+    for item in coverage.get("evaluated_decisions") or []:
+        if isinstance(item, dict) and isinstance(item.get("pool_id"), str):
+            decision_by_pool[item["pool_id"]] = item
+    refresh_failure_by_pool: dict[str, str] = {}
+    for item in coverage.get("refresh_failures") or []:
+        if isinstance(item, dict) and isinstance(item.get("pool_id"), str):
+            refresh_failure_by_pool[item["pool_id"]] = str(item.get("reason") or "REFRESH_FAILED")
+    deferred_coverage_by_pool: dict[str, dict[str, Any]] = {}
+    for item in coverage.get("deferred_pools") or []:
+        if isinstance(item, dict) and isinstance(item.get("pool_id"), str):
+            deferred_coverage_by_pool[item["pool_id"]] = item
+    excluded_coverage_reasons: dict[str, list[str]] = {}
+    for item in coverage.get("excluded_pools") or []:
+        if isinstance(item, dict) and isinstance(item.get("pool_id"), str):
+            excluded_coverage_reasons.setdefault(item["pool_id"], []).append(
+                str(item.get("reason") or "EXCLUDED")
+            )
+
+    pools_by_id: dict[str, dict[str, Any]] = {}
+
+    def ensure_pool(
+        pool_id: str,
+        *,
+        pair_address: str | None = None,
+        token_address: str | None = None,
+        symbol: str | None = None,
+        source: str | None = None,
+        synthetic: bool | None = None,
+        first_seen_at: str | None = None,
+    ) -> dict[str, Any]:
+        normalized = str(pool_id)
+        if ":" not in normalized:
+            normalized = f"solana:{normalized}"
+        if normalized not in pools_by_id:
+            chain, _, address = normalized.partition(":")
+            pools_by_id[normalized] = {
+                "pool_id": normalized,
+                "chain": chain or "solana",
+                "pool_address": pair_address or address,
+                "token_address": token_address,
+                "symbol": symbol,
+                "source": source,
+                "synthetic": bool(synthetic) if synthetic is not None else bool(outcome.synthetic),
+                "status": "RECEIVED_UNEVALUATED",
+                "evaluated": False,
+                "risk_label": None,
+                "score": None,
+                "score_threshold": float(config.paper.min_score),
+                "score_meets_threshold": None,
+                "risk_reason_codes": [],
+                "missing_critical_fields": [],
+                "assessment_id": None,
+                "snapshot_id": None,
+                "assessed_at": None,
+                "data_age_seconds": None,
+                "decision_mode": None,
+                "refresh_failure": None,
+                "queue_state": None,
+                "queue_defer_reason": None,
+                "defer_reason": None,
+                "exclusion_reason": None,
+                "queue_or_exclusion_reason": None,
+                "excluded_occurrences": [],
+                "queued_at": None,
+                "first_seen_at": first_seen_at,
+                "evaluation_count": None,
+                "provider_errors": [],
+                "required_fields": {},
+                "available_timestamps": {},
+                "_current_snapshot": False,
+            }
+        record = pools_by_id[normalized]
+        if pair_address and not record.get("pool_address"):
+            record["pool_address"] = pair_address
+        if token_address and not record.get("token_address"):
+            record["token_address"] = token_address
+        if symbol and not record.get("symbol"):
+            record["symbol"] = symbol
+        if source and not record.get("source"):
+            record["source"] = source
+        if first_seen_at and not record.get("first_seen_at"):
+            record["first_seen_at"] = first_seen_at
+        return record
+
+    def required_fields_for_snapshot(snapshot: TokenSnapshot) -> dict[str, dict[str, Any]]:
         required_fields: dict[str, dict[str, Any]] = {}
         for name in REQUIRED_SMOKE_FIELDS:
             field = snapshot.fields.get(name)
@@ -157,14 +311,41 @@ def build_smoke_summary(
             if not usable and issue:
                 status["issue"] = issue
             required_fields[name] = status
-        assessment = assessments_by_pair.get(snapshot.pair_address)
-        missing_critical: list[str] = []
-        risk_label = None
-        if assessment is not None:
-            risk_label = str(assessment["label"])
-            missing_critical = [
-                str(item) for item in json_loads(assessment["missing_critical_json"], [])
-            ]
+        return required_fields
+
+    for row in snapshots_rows:
+        chain = str(row["chain"])
+        pair_address = str(row["pair_address"])
+        pool_id = f"{chain}:{pair_address}"
+        try:
+            snapshot = TokenSnapshot.model_validate(json_loads(row["payload_json"], {}))
+        except Exception:
+            record = ensure_pool(
+                pool_id,
+                pair_address=pair_address,
+                token_address=row["token_address"],
+                symbol=row["symbol"],
+                first_seen_at=row["first_seen_at"],
+            )
+            record["parse_error"] = "STORED_SNAPSHOT_INVALID"
+            record["snapshot_id"] = int(row["id"])
+            record["_current_snapshot"] = True
+            record["status"] = "SNAPSHOT_INVALID"
+            continue
+        record = ensure_pool(
+            snapshot.pair_key,
+            pair_address=snapshot.pair_address,
+            token_address=snapshot.token_address,
+            symbol=snapshot.symbol,
+            source=snapshot.source,
+            synthetic=bool(snapshot.synthetic),
+            first_seen_at=row["first_seen_at"],
+        )
+        record["source"] = snapshot.source
+        record["synthetic"] = bool(snapshot.synthetic)
+        record["snapshot_id"] = int(row["id"])
+        record["_current_snapshot"] = True
+        record["required_fields"] = required_fields_for_snapshot(snapshot)
         source_created = row["source_created_at"] or snapshot.raw.get("source_created_at")
         provider_timestamp = snapshot.fields.get("pair_created_at")
         provider_pair_created_at = None
@@ -180,25 +361,194 @@ def build_smoke_summary(
                 provider_pair_created_at = to_iso(ensure_utc(parse_iso(raw_created)))
             except ValueError:
                 provider_pair_created_at = None
-        pools.append(
+        record["available_timestamps"] = {
+            "local_observed_at": to_iso(snapshot.observed_at),
+            "local_fetched_at": to_iso(snapshot.fetched_at),
+            "first_seen_at": row["first_seen_at"],
+            "provider_pair_created_at": provider_pair_created_at,
+        }
+
+    for row in assessment_rows:
+        chain = str(row["chain"])
+        pair_address = str(row["pair_address"])
+        pool_id = f"{chain}:{pair_address}"
+        record = ensure_pool(
+            pool_id,
+            pair_address=pair_address,
+            token_address=row["token_address"],
+            symbol=row["symbol"],
+        )
+        score = float(row["score"]) if row["score"] is not None else None
+        threshold = float(config.paper.min_score)
+        reasons = json_loads(row["reasons_json"], [])
+        missing = json_loads(row["missing_critical_json"], [])
+        decision = decision_by_pool.get(pool_id) or {}
+        failure = decision.get("refresh_failure") or refresh_failure_by_pool.get(pool_id)
+        record.update(
             {
-                "pool_id": snapshot.pair_key,
-                "pool_address": snapshot.pair_address,
-                "token_address": snapshot.token_address,
-                "symbol": snapshot.symbol,
-                "source": snapshot.source,
-                "synthetic": bool(snapshot.synthetic),
-                "available_timestamps": {
-                    "local_observed_at": to_iso(snapshot.observed_at),
-                    "local_fetched_at": to_iso(snapshot.fetched_at),
-                    "first_seen_at": row["first_seen_at"],
-                    "provider_pair_created_at": provider_pair_created_at,
-                },
-                "required_fields": required_fields,
-                "risk_label": risk_label,
-                "missing_critical_fields": missing_critical,
+                "status": "EVALUATED",
+                "evaluated": True,
+                "risk_label": str(row["label"]),
+                "score": score,
+                "score_threshold": threshold,
+                "score_meets_threshold": bool(score >= threshold) if score is not None else None,
+                "risk_reason_codes": [str(item) for item in reasons] if isinstance(reasons, list) else [],
+                "missing_critical_fields": [str(item) for item in missing] if isinstance(missing, list) else [],
+                "assessment_id": int(row["id"]),
+                "snapshot_id": int(row["snapshot_id"]),
+                "assessed_at": str(row["assessed_at"]),
+                "data_age_seconds": row["data_age_seconds"],
+                "decision_mode": decision.get("decision_mode"),
+                "refresh_failure": failure,
             }
         )
+
+    for row in queue_rows:
+        chain = str(row["chain"])
+        pool_address = str(row["pool_address"])
+        pool_id = f"{chain}:{pool_address}"
+        snapshot_symbol = None
+        snapshot_source = None
+        snapshot_observed = None
+        snapshot_fetched = None
+        try:
+            queued_snapshot = TokenSnapshot.model_validate(json_loads(row["snapshot_json"], {}))
+            snapshot_symbol = queued_snapshot.symbol
+            snapshot_source = queued_snapshot.source
+            snapshot_observed = to_iso(queued_snapshot.observed_at)
+            snapshot_fetched = to_iso(queued_snapshot.fetched_at)
+        except Exception:
+            queued_snapshot = None
+        record = ensure_pool(
+            pool_id,
+            pair_address=pool_address,
+            token_address=row["token_address"],
+            symbol=snapshot_symbol,
+            source=snapshot_source,
+            synthetic=bool(row["synthetic"]),
+            first_seen_at=row["first_seen_at"],
+        )
+        record["queue_state"] = str(row["status"])
+        record["queued_at"] = row["queued_at"]
+        record["first_seen_at"] = row["first_seen_at"]
+        record["evaluation_count"] = int(row["evaluation_count"])
+        if snapshot_observed and snapshot_fetched and not record.get("available_timestamps"):
+            record["available_timestamps"] = {
+                "local_observed_at": snapshot_observed,
+                "local_fetched_at": snapshot_fetched,
+                "first_seen_at": row["first_seen_at"],
+                "provider_pair_created_at": None,
+            }
+        if queued_snapshot is not None and not record.get("required_fields"):
+            record["required_fields"] = required_fields_for_snapshot(queued_snapshot)
+        if str(row["status"]) == "PENDING":
+            reason = str(row["last_reason"] or "")
+            deferred = deferred_coverage_by_pool.get(pool_id) or {}
+            if reason in {"", "AWAITING_EVALUATION"}:
+                reason = str(deferred.get("reason") or "QUEUED_DEFERRED")
+            record["queue_defer_reason"] = reason
+            record["defer_reason"] = reason
+            if not record["evaluated"]:
+                record["status"] = "QUEUED_DEFERRED"
+        elif str(row["status"]) == "EXCLUDED" and not record["evaluated"]:
+            reason = str(row["last_reason"] or "EXCLUDED")
+            record["exclusion_reason"] = reason
+            record["status"] = "EXCLUDED"
+        elif str(row["status"]) == "EVALUATED" and not record["evaluated"]:
+            record["status"] = "QUEUE_EVALUATED_INCOMPLETE"
+
+    for pool_id, item in deferred_coverage_by_pool.items():
+        record = ensure_pool(
+            pool_id,
+            pair_address=str(item.get("pool_id", "")).split(":", 1)[-1],
+            first_seen_at=item.get("first_seen_at"),
+        )
+        reason = str(item.get("reason") or "QUEUED_DEFERRED")
+        record["queue_defer_reason"] = record.get("queue_defer_reason") or reason
+        record["defer_reason"] = reason
+        if item.get("queued_at") and not record.get("queued_at"):
+            record["queued_at"] = item["queued_at"]
+        if item.get("evaluation_count") is not None and record.get("evaluation_count") is None:
+            record["evaluation_count"] = int(item["evaluation_count"])
+        if not record["evaluated"]:
+            record["status"] = "QUEUED_DEFERRED"
+
+    for pool_id, reasons in excluded_coverage_reasons.items():
+        record = ensure_pool(
+            pool_id,
+            pair_address=pool_id.split(":", 1)[-1],
+        )
+        unique_reasons = _unique_strings(reasons)
+        record["excluded_occurrences"] = _unique_strings(
+            list(record.get("excluded_occurrences") or []) + unique_reasons
+        )
+        if not record["evaluated"]:
+            record["exclusion_reason"] = "; ".join(unique_reasons)
+            record["status"] = "EXCLUDED"
+
+    for pool_id in coverage.get("returned_pool_ids") or []:
+        if not isinstance(pool_id, str):
+            continue
+        record = ensure_pool(pool_id, pair_address=pool_id.split(":", 1)[-1])
+        if (
+            not record["evaluated"]
+            and not record.get("defer_reason")
+            and not record.get("exclusion_reason")
+            and record["status"] == "RECEIVED_UNEVALUATED"
+        ):
+            record["status"] = "RECEIVED_UNACCOUNTED"
+            record["queue_or_exclusion_reason"] = "NO_ASSESSMENT_OR_QUEUE_RECORD"
+
+    def associate_provider_errors(record: dict[str, Any]) -> list[str]:
+        matches: list[Any] = []
+        pair_address = str(record.get("pool_address") or "")
+        token_address = str(record.get("token_address") or "")
+        pool_id = str(record.get("pool_id") or "")
+        for error in list(scan_meta.get("provider_errors") or []) + scan_error_chunks + outcome_errors:
+            text = str(error)
+            if (pair_address and pair_address in text) or (
+                token_address and token_address in text
+            ) or (pool_id and pool_id in text):
+                matches.append(text)
+        failure = record.get("refresh_failure")
+        if failure:
+            matches.append(f"POOL_REFRESH_FAILED:{pool_id}:{failure}")
+        for raw in raw_rows:
+            raw_error = raw.get("error")
+            if not raw_error:
+                continue
+            endpoint = str(raw.get("endpoint") or "")
+            source_url = str(raw.get("source_url") or "")
+            if pair_address and (pair_address in endpoint or pair_address in source_url):
+                matches.append(f"raw {raw.get('kind')}:{raw.get('status_code')}:{raw_error}")
+        return _unique_strings(matches)
+
+    pools: list[dict[str, Any]] = []
+    for record in pools_by_id.values():
+        record["provider_errors"] = associate_provider_errors(record)
+        if record["evaluated"]:
+            record["status"] = "EVALUATED"
+        elif record.get("exclusion_reason"):
+            record["status"] = "EXCLUDED"
+        elif record.get("defer_reason"):
+            record["status"] = "QUEUED_DEFERRED"
+        elif record.get("queue_state") == "PENDING":
+            record["status"] = "QUEUED_DEFERRED"
+            reason = "QUEUED_DEFERRED"
+            record["defer_reason"] = record["defer_reason"] or reason
+            record["queue_defer_reason"] = record["queue_defer_reason"] or reason
+        record["queue_or_exclusion_reason"] = (
+            record.get("exclusion_reason")
+            or record.get("defer_reason")
+            or record.get("queue_or_exclusion_reason")
+        )
+        record["reason"] = record["queue_or_exclusion_reason"]
+        record["queue_or_exclusion_reasons"] = _unique_strings(
+            list(record.get("excluded_occurrences") or [])
+            + ([record["queue_or_exclusion_reason"]] if record["queue_or_exclusion_reason"] else [])
+        )
+        record.pop("_current_snapshot", None)
+        pools.append(record)
 
     raw_statuses = [
         {
@@ -215,7 +565,7 @@ def build_smoke_summary(
         (str(row.get("fetched_at")) for row in raw_rows if row.get("fetched_at")),
         default=None,
     )
-    errors = [redact_error(item) for item in (outcome.errors or [])]
+    provider_errors = _unique_strings(provider_errors)
     provider_reached = bool(raw_rows)
     retrieved_at = (
         str(scan_row["finished_at"] or scan_row["started_at"])
@@ -223,6 +573,45 @@ def build_smoke_summary(
         else (outcome.finished_at or to_iso(now))
     )
     latest_scan = scan_row
+    assessment_counts: dict[str, int] = {
+        "PAPER_BUY_CANDIDATE": 0,
+        "HOLD_INSUFFICIENT_DATA": 0,
+        "REJECT": 0,
+    }
+    for row in assessment_rows:
+        label = str(row.get("label"))
+        if label in assessment_counts:
+            assessment_counts[label] += 1
+    evaluated_pool_count = sum(1 for record in pools if record["evaluated"])
+    queued_deferred_count_records = sum(
+        1 for record in pools if record["status"] == "QUEUED_DEFERRED"
+    )
+    excluded_count_records = sum(1 for record in pools if record["status"] == "EXCLUDED")
+    coverage_evaluated = (
+        int(coverage["evaluated"]) if isinstance(coverage.get("evaluated"), int) else evaluated_pool_count
+    )
+    coverage_queued = (
+        int(coverage["queued"]) if isinstance(coverage.get("queued"), int) else queued_deferred_count_records
+    )
+    coverage_excluded = (
+        int(coverage["excluded"]) if isinstance(coverage.get("excluded"), int) else excluded_count_records
+    )
+    paper_orders_count = len(order_rows)
+    paper_positions_count = len(position_rows)
+    counts = {
+        "evaluations": len(assessment_rows),
+        "evaluated_pools": evaluated_pool_count,
+        "queued_deferred_pools": queued_deferred_count_records,
+        "queued_pools": queued_deferred_count_records,
+        "deferred_pools": queued_deferred_count_records,
+        "excluded_pools": excluded_count_records,
+        "coverage_evaluated": coverage_evaluated,
+        "coverage_queued": coverage_queued,
+        "coverage_excluded": coverage_excluded,
+        "paper_orders": paper_orders_count,
+        "paper_positions": paper_positions_count,
+        "paper_open_positions": open_position_count,
+    }
     return {
         "status": outcome.status,
         "scope": "BOUNDED_ONE_SHOT_READ_ONLY_SMOKE_TEST",
@@ -235,8 +624,14 @@ def build_smoke_summary(
         "scan_id": outcome.scan_id,
         "provider_reached": provider_reached,
         "provider_reported_pool_count": _raw_pool_count(raw_rows),
-        "returned_pool_count": len(pools),
-        "recorded_pool_count": len(pools),
+        "returned_pool_count": len(snapshots_rows),
+        "recorded_pool_count": len(snapshots_rows),
+        "received_pool_count": (
+            int(coverage["returned"]) if isinstance(coverage.get("returned"), int) else len(snapshots_rows)
+        ),
+        "evaluated_pool_count": evaluated_pool_count,
+        "queued_deferred_pool_count": queued_deferred_count_records,
+        "excluded_pool_count": excluded_count_records,
         "pool_ids": [pool["pool_id"] for pool in pools],
         "pools": pools,
         "required_fields": list(REQUIRED_SMOKE_FIELDS),
@@ -244,6 +639,7 @@ def build_smoke_summary(
             1
             for pool in pools
             if isinstance(pool.get("required_fields"), dict)
+            and pool["required_fields"]
             and all(item.get("fresh") for item in pool["required_fields"].values())
         ),
         "available_data_timestamps": {
@@ -257,16 +653,25 @@ def build_smoke_summary(
         },
         "raw_response_count": len(raw_rows),
         "raw_responses": raw_statuses,
-        "errors": errors,
-        "risk_assessment_counts": {
-            "PAPER_BUY_CANDIDATE": int(outcome.passed),
-            "HOLD_INSUFFICIENT_DATA": int(outcome.held),
-            "REJECT": int(outcome.rejected),
-        },
+        "errors": outcome_errors,
+        "provider_errors": provider_errors,
+        "risk_assessment_counts": assessment_counts,
+        "evaluations_count": len(assessment_rows),
+        "evaluation_count": len(assessment_rows),
+        "queued_deferred_count": coverage_queued,
+        "deferred_count": coverage_queued,
+        "excluded_count": coverage_excluded,
+        "paper_orders_count": paper_orders_count,
+        "paper_positions_count": paper_positions_count,
+        "paper_open_positions_count": open_position_count,
+        "counts": counts,
         "paper_workflow": {
             "paper_only": True,
-            "assessments_recorded": len(assessments_by_pair),
+            "assessments_recorded": len(assessment_rows),
             "paper_results_count": len(outcome.paper_results or []),
+            "orders_recorded": paper_orders_count,
+            "positions_recorded": paper_positions_count,
+            "open_positions": open_position_count,
             "reconciliation_ok": bool(paper.reconcile().get("ok")),
         },
         "request_budget": {
@@ -276,10 +681,11 @@ def build_smoke_summary(
             ),
             "max_retries_in_smoke_mode": 0,
             "ohlcv_pools_per_scan_in_smoke_mode": 0,
+            "pending_pool_refresh_in_smoke_mode": False,
             "page": 1,
         },
         "coverage_note": SMOKE_COVERAGE_SYNTHETIC if outcome.synthetic else SMOKE_COVERAGE_LIVE,
-        "scan_coverage": outcome.coverage if isinstance(getattr(outcome, "coverage", None), dict) else {},
+        "scan_coverage": coverage,
     }
 
 
@@ -298,11 +704,19 @@ async def run_smoke(
         provider = GeckoTerminalReadOnlyProvider(
             effective_config.geckoterminal, transport=transport
         )
+    elif isinstance(provider, GeckoTerminalReadOnlyProvider):
+        effective_config = config.model_copy(deep=True)
+        one_shot_gecko = provider.config.model_copy(
+            update={"enabled": True, "max_retries": 0, "ohlcv_pools_per_scan": 0}
+        )
+        provider = GeckoTerminalReadOnlyProvider(
+            one_shot_gecko,
+            transport=provider._transport,
+            sleep_fn=provider._sleep_fn,
+        )
+        effective_config.geckoterminal = one_shot_gecko
     else:
         effective_config = config.model_copy(deep=True)
-        effective_config.app.max_tokens_per_scan = max(
-            int(effective_config.app.max_tokens_per_scan), 20
-        )
     path = db_path or str(resolve_database_path(DEFAULT_SMOKE_DB))
     db = Database(path)
     scan_time = ensure_utc(now or utcnow())
@@ -315,6 +729,7 @@ async def run_smoke(
         provider=provider,
         risk=risk,
         paper=paper,
+        smoke_mode=True,
     )
     outcome = await scanner.run_scan(trigger="smoke", now=scan_time)
     return build_smoke_summary(

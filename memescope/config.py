@@ -91,7 +91,7 @@ class AppConfig(BaseModel):
     allow_remote_bind: bool = False
     utc_timestamps: Literal[True] = True
     ui_locale: str = "fa-IR"
-    max_tokens_per_scan: int = Field(default=20, ge=1, le=50)
+    max_tokens_per_scan: int = Field(default=12, ge=1, le=50)
     max_queue_size: int = Field(default=200, ge=1, le=5000)
     scan_interval_seconds: int = Field(default=60, ge=5, le=86400)
     max_requests_per_minute: int = Field(default=30, ge=1, le=300)
@@ -292,6 +292,34 @@ class GeckoTerminalConfig(BaseModel):
         return (1 + self.ohlcv_pools_per_scan) * (1 + self.max_retries)
 
 
+class SolanaRpcConfig(BaseModel):
+    """Optional read-only Solana JSON-RPC getAccountInfo source.
+
+    No endpoint is assumed: the URL must be supplied explicitly and RPC use
+    requires ``enabled=true``. Only base-mint/freeze authority reads are made;
+    no API key, auth header, or automatic retry is used.
+    """
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    enabled: bool = False
+    url: str = ""
+    timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        if not isinstance(value, str) or not value.strip():
+            return ""
+        return _validate_https_base_url(value)
+
+    @model_validator(mode="after")
+    def validate_explicit_endpoint(self) -> "SolanaRpcConfig":
+        if self.enabled and not self.url:
+            raise ValueError("solana_rpc.enabled=true requires an explicit solana_rpc.url")
+        return self
+
+
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -302,6 +330,7 @@ class Config(BaseModel):
     llm: LLMConfig
     dexscreener: DexScreenerConfig = Field(default_factory=DexScreenerConfig)
     geckoterminal: GeckoTerminalConfig = Field(default_factory=GeckoTerminalConfig)
+    solana_rpc: SolanaRpcConfig = Field(default_factory=SolanaRpcConfig)
     data_mode: Literal["demo", "dexscreener", "geckoterminal"] = "demo"
     config_path: str = ""
 
@@ -463,6 +492,15 @@ def load_config(path: str | Path | None = None, environ: dict[str, str] | None =
     if "MEMESCOPE_LLM_MODEL" in env:
         llm_raw["model"] = env["MEMESCOPE_LLM_MODEL"].strip()
     data["llm"] = llm_raw
+
+    rpc_raw = dict(data.get("solana_rpc") or {})
+    if "MEMESCOPE_SOLANA_RPC_ENABLED" in env:
+        rpc_raw["enabled"] = _parse_bool(env["MEMESCOPE_SOLANA_RPC_ENABLED"])
+    if "MEMESCOPE_SOLANA_RPC_URL" in env:
+        rpc_raw["url"] = env["MEMESCOPE_SOLANA_RPC_URL"].strip()
+    if "MEMESCOPE_SOLANA_RPC_TIMEOUT_SECONDS" in env:
+        rpc_raw["timeout_seconds"] = float(env["MEMESCOPE_SOLANA_RPC_TIMEOUT_SECONDS"])
+    data["solana_rpc"] = rpc_raw
 
     config = Config.model_validate(data)
     if config.llm.enabled is not False:

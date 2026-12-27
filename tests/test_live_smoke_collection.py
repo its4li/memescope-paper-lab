@@ -156,12 +156,22 @@ def test_one_shot_smoke_reports_missing_or_invalid_fields_without_inventing(conf
     )
     assert summary["status"] == "COMPLETED_WITH_ERRORS"
     assert summary["returned_pool_count"] == 1
+    assert summary["counts"]["evaluations"] == 1
+    assert summary["paper_orders_count"] == 0
+    assert summary["paper_positions_count"] == 0
     fields = summary["pools"][0]["required_fields"]
     assert fields["price_usd"]["present"] is False
     assert fields["price_usd"]["fresh"] is False
     assert fields["liquidity_usd"]["present"] is False
     assert fields["volume_24h_usd"]["present"] is False
     assert fields["buys_24h"]["present"] is True
+    pool_record = summary["pools"][0]
+    assert pool_record["status"] == "EVALUATED"
+    assert pool_record["score"] is not None
+    assert pool_record["score_threshold"] == 65.0
+    assert pool_record["risk_label"] == "HOLD_INSUFFICIENT_DATA"
+    assert pool_record["risk_reason_codes"]
+    assert any("INVALID_OR_MISSING_PRICE" in error for error in pool_record["provider_errors"])
     assert any("INVALID_OR_MISSING_PRICE" in error for error in summary["errors"])
     assert any("INVALID_OR_MISSING_LIQUIDITY" in error for error in summary["errors"])
     assert any("INVALID_OR_MISSING_VOLUME_H24" in error for error in summary["errors"])
@@ -295,6 +305,11 @@ def test_smoke_cli_fixture_output_is_labeled_synthetic_and_never_live(tmp_path, 
     assert payload["synthetic"] is True
     assert payload["provider"] == "synthetic_demo"
     assert payload["returned_pool_count"] == 9
+    assert payload["counts"]["evaluations"] == 9
+    assert payload["paper_orders_count"] >= 1
+    assert payload["paper_positions_count"] >= 1
+    assert payload["counts"]["paper_orders"] == payload["paper_orders_count"]
+    assert payload["counts"]["paper_positions"] == payload["paper_positions_count"]
     assert "latest pools returned by provider" in payload["coverage_note"]
 
 
@@ -413,3 +428,186 @@ def test_smoke_and_collection_sources_have_no_signing_or_submission_calls():
             "swap_route",
         ):
             assert forbidden not in source, (name, forbidden)
+
+
+
+def test_smoke_per_pool_report_includes_status_scores_reasons_and_queue_counts(config, tmp_path):
+    from tests.test_geckoterminal import gecko_config, new_pools_payload
+
+    pools = [make_pool(f"R{chr(65 + index)}", liquidity=1000.0 + index) for index in range(14)]
+    provider = one_shot_provider(
+        lambda request: httpx.Response(200, json=new_pools_payload(*pools))
+    )
+    summary = asyncio.run(
+        run_smoke(config, db_path=str(tmp_path / "report.db"), now=FIXED_NOW, provider=provider)
+    )
+    assert summary["status"] == "COMPLETED_PARTIAL"
+    assert summary["evaluations_count"] == 12
+    assert summary["queued_deferred_count"] == 2
+    assert summary["counts"]["evaluations"] == 12
+    assert summary["counts"]["queued_deferred_pools"] == 2
+    assert summary["counts"]["excluded_pools"] == 0
+    assert len(summary["pools"]) == 14
+    evaluated = [item for item in summary["pools"] if item["status"] == "EVALUATED"]
+    deferred = [item for item in summary["pools"] if item["status"] == "QUEUED_DEFERRED"]
+    assert len(evaluated) == 12
+    assert len(deferred) == 2
+    for item in evaluated:
+        assert item["risk_label"] == "HOLD_INSUFFICIENT_DATA"
+        assert item["score"] is not None
+        assert item["score_threshold"] == 65.0
+        assert item["score_meets_threshold"] is (item["score"] >= 65.0)
+        assert "CRITICAL_FIELD_UNKNOWN" in item["risk_reason_codes"]
+        assert "mint_authority" in item["missing_critical_fields"]
+    for item in deferred:
+        assert item["queue_state"] == "PENDING"
+        assert item["queue_defer_reason"] == "EVALUATION_CAP_DEFERRED"
+        assert item["queue_or_exclusion_reason"] == "EVALUATION_CAP_DEFERRED"
+        assert item["queued_at"] is not None
+    assert summary["paper_orders_count"] == 0
+    assert summary["paper_positions_count"] == 0
+
+
+def test_smoke_reports_excluded_pool_reason_and_received_counts(config, tmp_path):
+    good = make_pool("Good")
+    bad = make_pool("NoMeta")
+    bad["included"] = [
+        item for item in bad["included"]
+        if item["attributes"].get("symbol") != "SYNNoMeta"
+    ]
+    provider = one_shot_provider(
+        lambda request: httpx.Response(200, json=new_pools_payload(good, bad))
+    )
+    summary = asyncio.run(
+        run_smoke(config, db_path=str(tmp_path / "excluded.db"), now=FIXED_NOW, provider=provider)
+    )
+    assert summary["received_pool_count"] == 2
+    assert summary["evaluations_count"] == 1
+    assert summary["excluded_count"] == 1
+    assert summary["counts"]["excluded_pools"] == 1
+    assert summary["provider_errors"]
+    by_status = {item["status"]: item for item in summary["pools"]}
+    assert "EVALUATED" in by_status
+    assert "EXCLUDED" in by_status
+    excluded = by_status["EXCLUDED"]
+    assert "POOL_SKIPPED" in excluded["exclusion_reason"]
+    assert excluded["queue_or_exclusion_reason"] == excluded["exclusion_reason"]
+
+
+def test_smoke_injected_gecko_provider_with_retry_and_ohlcv_enabled_makes_one_get(
+    config, tmp_path
+):
+    from memescope.models import TokenSnapshot, to_iso as _to_iso
+    from memescope.db import json_dumps
+    from memescope.providers.demo import demo_address
+
+    db_path = tmp_path / "pending-smoke.db"
+    db = Database(str(db_path))
+    token_address = demo_address("SmokePendingToken")
+    pool_address = demo_address("SmokePendingPool")
+    pending_snapshot = TokenSnapshot(
+        chain="solana",
+        token_address=token_address,
+        pair_address=pool_address,
+        symbol="SMK-PENDING",
+        name="Pending Smoke Pool",
+        source="geckoterminal_keyless",
+        synthetic=False,
+        observed_at=FIXED_NOW,
+        fetched_at=FIXED_NOW,
+        fields={},
+        raw={},
+    )
+    db.execute(
+        """
+        INSERT INTO pool_evaluation_queue(
+            provider, chain, pool_address, token_address, snapshot_json,
+            observed_at, fetched_at, first_seen_at, queued_at, last_reason,
+            synthetic, status, evaluation_count
+        ) VALUES (?, 'solana', ?, ?, ?, ?, ?, ?, ?, 'EVALUATION_CAP_DEFERRED', 0, 'PENDING', 0)
+        """,
+        (
+            "geckoterminal_keyless",
+            pool_address,
+            token_address,
+            json_dumps(pending_snapshot.serializable()),
+            _to_iso(FIXED_NOW),
+            _to_iso(FIXED_NOW),
+            _to_iso(FIXED_NOW),
+            _to_iso(FIXED_NOW),
+        ),
+    )
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        return httpx.Response(429, headers={"Retry-After": "2"}, text="rate limited")
+
+    enabled_provider_config = GeckoTerminalConfig(
+        enabled=True,
+        max_retries=1,
+        ohlcv_pools_per_scan=1,
+        max_requests_per_minute=5,
+    )
+    provider = GeckoTerminalReadOnlyProvider(
+        enabled_provider_config,
+        transport=httpx.MockTransport(handler),
+    )
+    assert provider.planned_requests == 4
+    summary = asyncio.run(
+        run_smoke(config, db_path=str(db_path), now=FIXED_NOW, provider=provider)
+    )
+    assert calls["count"] == 1  # exactly one new_pools GET, no retry/OHLCV/refresh GET
+    assert provider.config.max_retries == 1
+    assert provider.config.ohlcv_pools_per_scan == 1
+    assert len(summary["raw_responses"]) == 1
+    assert summary["raw_responses"][0]["kind"] == "new_pools"
+    assert summary["raw_responses"][0]["status_code"] == 429
+    assert summary["request_budget"]["planned_requests_per_scan"] == 1
+    assert summary["request_budget"]["max_retries_in_smoke_mode"] == 0
+    assert summary["request_budget"]["ohlcv_pools_per_scan_in_smoke_mode"] == 0
+    assert summary["request_budget"]["pending_pool_refresh_in_smoke_mode"] is False
+    assert summary["queued_deferred_count"] >= 1
+    assert summary["counts"]["queued_deferred_pools"] >= 1
+    assert summary["paper_orders_count"] == 0
+    assert summary["paper_positions_count"] == 0
+    assert any("HTTP_429" in error for error in summary["errors"])
+    record = next(item for item in summary["pools"] if item["pool_address"] == pool_address)
+    assert record["status"] == "QUEUED_DEFERRED"
+    assert record["queue_or_exclusion_reason"] == "SMOKE_NO_PENDING_REFRESH"
+    queue_row = db.fetchone(
+        "SELECT status, last_reason FROM pool_evaluation_queue WHERE pool_address = ?",
+        (pool_address,),
+    )
+    assert queue_row["status"] == "PENDING"
+    assert queue_row["last_reason"] == "SMOKE_NO_PENDING_REFRESH"
+
+
+def test_smoke_default_provider_is_one_get_even_with_retry_and_ohlcv_config(config, tmp_path):
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        return httpx.Response(429, headers={"Retry-After": "2"}, text="rate limited")
+
+    smoke_config = config.model_copy(deep=True)
+    smoke_config.data_mode = "geckoterminal"
+    smoke_config.geckoterminal = GeckoTerminalConfig(
+        enabled=True,
+        max_retries=1,
+        ohlcv_pools_per_scan=1,
+        max_requests_per_minute=5,
+    )
+    summary = asyncio.run(
+        run_smoke(
+            smoke_config,
+            db_path=str(tmp_path / "default-smoke.db"),
+            now=FIXED_NOW,
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    assert calls["count"] == 1
+    assert summary["raw_response_count"] == 1
+    assert summary["raw_responses"][0]["status_code"] == 429
+    assert summary["request_budget"]["planned_requests_per_scan"] == 1
+    assert summary["evaluations_count"] == 0
