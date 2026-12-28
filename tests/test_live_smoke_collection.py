@@ -648,7 +648,8 @@ def test_smoke_20_pools_with_rpc_enabled_looks_up_only_12_selected_pools(config,
     config.mint_authority_rpc = MintAuthorityRpcConfig(
         enabled=True, url="https://rpc.example.invalid"
     )
-    pools = [make_pool(f"P{index}", liquidity=1000.0 + index) for index in range(20)]
+    tags = "ABCDEFGHJKLMNPQRSTUV"
+    pools = [make_pool(f"Pool{tags[index]}", liquidity=1000.0 + index) for index in range(20)]
     provider = one_shot_provider(
         lambda request: httpx.Response(200, json=new_pools_payload(*pools))
     )
@@ -666,6 +667,7 @@ def test_smoke_20_pools_with_rpc_enabled_looks_up_only_12_selected_pools(config,
         )
     )
     assert summary["status"] == "COMPLETED_PARTIAL"
+    assert summary["errors"] == []
     assert summary["evaluations_count"] == 12
     assert summary["queued_deferred_count"] == 8
     assert summary["market_page_requests"] == 1
@@ -706,7 +708,8 @@ def test_smoke_rpc_disabled_or_not_explicitly_enabled_performs_zero_lookups(conf
     config.mint_authority_rpc = MintAuthorityRpcConfig(
         enabled=False, url="https://rpc.example.invalid"
     )
-    pools = [make_pool(f"D{index}", liquidity=1000.0 + index) for index in range(4)]
+    tags = "WXYZ"
+    pools = [make_pool(f"Disabled{tags[index]}", liquidity=1000.0 + index) for index in range(4)]
     provider = one_shot_provider(
         lambda request: httpx.Response(200, json=new_pools_payload(*pools))
     )
