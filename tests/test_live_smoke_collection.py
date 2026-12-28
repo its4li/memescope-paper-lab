@@ -772,7 +772,7 @@ def test_smoke_path_bearing_rpc_endpoint_never_persisted_or_logged(config, tmp_p
             )
         )
     assert len(calls) == 1
-    assert calls[0].url.host == f"{subdomain_secret}.rpc.example.invalid"
+    assert calls[0].url.host == f"{subdomain_secret}.rpc.example.invalid".lower()
     assert calls[0].url.path == f"/v1/{secret}"
     assert summary["authority_lookup_requests"] == 1
     assert summary["market_page_requests"] == 1
