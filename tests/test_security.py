@@ -26,10 +26,15 @@ FORBIDDEN_MODULES = {
 FORBIDDEN_CALL_NAMES = {
     "send_transaction",
     "send_raw_transaction",
+    "send_signed_transaction",
     "sign_transaction",
+    "sign_and_send_transaction",
     "sign_message",
     "sign_all_transactions",
     "send_and_confirm_transaction",
+    "broadcast_transaction",
+    "connect_wallet",
+    "confirm_transaction",
     "place_order",
     "create_order",
     "submit_order",
@@ -53,6 +58,12 @@ FORBIDDEN_SUBSTRINGS = (
     "raydium_sdk",
     "pump.fun",
     "walletconnect",
+    "keypair",
+    "broadcast",
+    "send_transaction",
+    "sign_transaction",
+    "sign_and_send",
+    "connect_wallet",
     "/swap",
     "swap_route",
 )
@@ -198,13 +209,36 @@ def test_default_binding_is_loopback(config):
 
 
 def test_provider_configs_introduce_no_wallet_or_credential_fields():
-    from memescope.config import DexScreenerConfig, GeckoTerminalConfig
+    from memescope.config import DexScreenerConfig, GeckoTerminalConfig, QuoteConfig
 
     forbidden = ("key", "secret", "wallet", "password", "credential", "seed", "mnemonic")
-    for model in (GeckoTerminalConfig, DexScreenerConfig):
+    for model in (GeckoTerminalConfig, DexScreenerConfig, QuoteConfig):
         fields = list(model.model_fields)
         assert not any(word in field.lower() for field in fields for word in forbidden), fields
     assert "private_key" not in " ".join(GeckoTerminalConfig.model_fields).lower()
+
+
+def test_live_paper_and_quote_defaults_are_offline_and_paper_only(config):
+    from memescope.config import QuoteConfig
+
+    assert config.live_paper.enabled is False
+    assert config.live_paper.paper_only is True
+    assert config.live_paper.require_order_quotes is True
+    assert config.quote.enabled is False
+    assert config.quote.max_requests_per_minute <= 30
+    assert QuoteConfig().min_interval_seconds >= 2.0
+    assert "LIVE" in config.live_paper.banner
+    assert "PAPER" in config.live_paper.banner
+
+
+def test_buy_sell_path_cannot_sign_or_broadcast():
+    for needle in ("broadcast", "keypair", "send_transaction", "sign_transaction", "connect_wallet"):
+        assert needle in FORBIDDEN_SUBSTRINGS
+    assert forbidden_substring_offences(SOURCE_FILES) == []
+    for module_name in ("paper.py", "providers/quote.py", "live.py", "collect.py"):
+        source = (PACKAGE_ROOT / module_name).read_text(encoding="utf-8").lower()
+        for needle in ("broadcast", "keypair", "send_transaction", "sign_transaction", "connect_wallet"):
+            assert needle not in source, (module_name, needle)
 
 
 def test_llm_cannot_trade_or_alter_limits(config):

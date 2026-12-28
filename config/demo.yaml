@@ -53,6 +53,31 @@ mint_authority_rpc:
   url: ""
   timeout_seconds: 10
 
+live_paper:
+  # Explicit live-data paper mode (default disabled; normal startup/test stay offline).
+  # Start with: python -m memescope.live --live-data --paper
+  enabled: false
+  paper_only: true
+  require_order_quotes: true
+  banner: "LIVE READ-ONLY MARKET DATA - PAPER TRADING SIMULATED ONLY"
+
+quote:
+  # Optional keyless read-only quote source for the intended paper order size.
+  # Current documented V2 order quote contract:
+  # https://developers.jup.ag/docs/api-reference/swap/order (verified 2026):
+  # GET https://api.jup.ag/swap/v2/order without `taker` returns a quote with
+  # transaction null; no API key, no auth header, one GET per order, no retries.
+  # A quote is not an executed trade or guaranteed fill. If unavailable/malformed
+  # in live-paper mode, the paper order is recorded unfilled/unknown.
+  enabled: false
+  base_url: "https://api.jup.ag/swap/v2"
+  timeout_seconds: 8
+  max_requests_per_minute: 30
+  min_interval_seconds: 2.0
+  notes: >-
+    Keyless requests are documented at ~0.5 requests/second; this client enforces
+    a minimum 2-second interval by default and one sequential GET per quote.
+
 app:
   name: "MemeScope Paper Lab"
   environment: "local"

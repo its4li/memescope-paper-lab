@@ -531,6 +531,17 @@ class GeckoTerminalReadOnlyProvider:
         dex_rel = _relationship_id(relationships, "dex")
 
         fields: dict[str, FieldValue] = {}
+        base_decimals: int | None = None
+        if "decimals" in base_meta and base_meta.get("decimals") is not None:
+            raw_decimals = base_meta.get("decimals")
+            if (
+                isinstance(raw_decimals, bool)
+                or not isinstance(raw_decimals, int)
+                or not 0 <= raw_decimals <= 255
+            ):
+                self._errors.append(f"INVALID_BASE_TOKEN_DECIMALS:{pool_address}")
+            else:
+                base_decimals = raw_decimals
 
         def put(
             field_name: str,
@@ -590,6 +601,29 @@ class GeckoTerminalReadOnlyProvider:
         else:
             put("buys_24h", buys)
             put("sells_24h", sells)
+        if isinstance(h24, dict) and "unique_traders" in h24 and h24.get("unique_traders") is not None:
+            unique_traders = _integer(h24.get("unique_traders"))
+            if unique_traders is None:
+                self._errors.append(f"INVALID_UNIQUE_TRADERS_H24:{pool_address}")
+            else:
+                put(
+                    "unique_traders_h24",
+                    unique_traders,
+                    note=(
+                        "GeckoTerminal transactions.h24.unique_traders; a single-pool "
+                        "24h trader count, not a cross-pool unique-wallet total and not "
+                        "proof of wash trading."
+                    ),
+                )
+        if base_decimals is not None:
+            put(
+                "base_token_decimals",
+                base_decimals,
+                note=(
+                    "Base token decimals supplied by provider token metadata; used for "
+                    "paper order quote sizing, not a market metric."
+                ),
+            )
 
         created_raw = attrs.get("pool_created_at")
         created_at: datetime | None = None
@@ -615,7 +649,12 @@ class GeckoTerminalReadOnlyProvider:
             "chain": chain,
             "pool_id": raw_pool.get("id"),
             "pool_address": pool_address,
-            "base_token": {"address": base_addr, "symbol": symbol.strip(), "name": name.strip()},
+            "base_token": {
+                "address": base_addr,
+                "symbol": symbol.strip(),
+                "name": name.strip(),
+                "decimals": base_decimals,
+            },
             "quote_token": (
                 {
                     "address": quote_addr,

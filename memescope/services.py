@@ -118,6 +118,21 @@ class AppServices:
             snapshot = TokenSnapshot.model_validate(json_loads(row["payload_json"], {}))
         except Exception:
             return None
+        if self.paper.require_live_quotes:
+            context = self.paper.fetch_exit_quote(now=now, snapshot=snapshot, position=position)
+            if (
+                not context.get("ok")
+                or context.get("price") is None
+                or context.get("liquidity") is None
+            ):
+                return None
+            quote_obj = context.get("quote")
+            return {
+                "price": float(context["price"]),
+                "liquidity": float(context["liquidity"]),
+                "observed_at": str(context.get("observed_at")),
+                "quote_source": getattr(quote_obj, "provider", "readonly_quote_v2"),
+            }
         quote, liquidity, issue = self.paper.fresh_quote(
             snapshot, now,
             expected_chain=position["chain"],
@@ -252,6 +267,14 @@ class AppServices:
         freshness = self.provider_freshness()
         return {
             "paper_trading_only": True,
+            "simulation_label": "SIMULATED_PAPER",
+            "pnl_label": "SIMULATED_PAPER_PNL",
+            "live_paper": {
+                "enabled": bool(self.config.live_paper.enabled),
+                "require_order_quotes": bool(self.config.live_paper.require_order_quotes),
+                "banner": self.config.live_paper.banner,
+                "simulation_label": "SIMULATED_PAPER",
+            },
             "synthetic": bool(self.provider.synthetic),
             "demo_mode_label": self.config.app.demo_mode_label if self.provider.synthetic else None,
             "data_mode": self.config.data_mode,

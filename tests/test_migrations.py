@@ -19,8 +19,8 @@ def _versions(db: Database) -> list[int]:
 
 def test_fresh_database_applies_all_migrations_and_new_tables():
     db = Database(":memory:")
-    assert [version for version, _ in MIGRATIONS] == [1, 2, 3, 4]
-    assert _versions(db) == [1, 2, 3, 4]
+    assert [version for version, _ in MIGRATIONS] == [1, 2, 3, 4, 5]
+    assert _versions(db) == [1, 2, 3, 4, 5]
     tables = {
         row["name"]
         for row in db.fetchall("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -53,7 +53,7 @@ def test_migration_3_is_additive_and_preserves_existing_data(tmp_path):
     connection.close()
 
     db = Database(path)
-    assert _versions(db) == [1, 2, 3, 4]
+    assert _versions(db) == [1, 2, 3, 4, 5]
     portfolio = db.fetchone("SELECT * FROM portfolios WHERE id = 1")
     assert portfolio["starting_balance_usd"] == 30.0
     ledger = db.fetchone("SELECT * FROM ledger WHERE entry_type = 'OPENING_BALANCE'")
@@ -68,7 +68,7 @@ def test_migration_3_is_additive_and_preserves_existing_data(tmp_path):
         "'2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 1, '{}')"
     )
     reopened = Database(path)
-    assert _versions(reopened) == [1, 2, 3, 4]
+    assert _versions(reopened) == [1, 2, 3, 4, 5]
     assert reopened.fetchone("SELECT COUNT(*) AS c FROM pool_discovery")["c"] == 1
 
 
@@ -86,10 +86,10 @@ def test_migration_rollback_is_documented_as_restore_backup_or_drop_new_tables(t
         for table in ("evaluation_runs", "ohlcv_candles", "pool_discovery", "provider_raw_responses"):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("DELETE FROM schema_migrations WHERE version = 3")
-    assert _versions(db) == [1, 2, 4]
-    # Re-applying migration 3 works on the rolled-back database while migration 4 remains.
+    assert _versions(db) == [1, 2, 4, 5]
+    # Re-applying migration 3 works on the rolled-back database while migration 4/5 remain.
     db.migrate()
-    assert _versions(db) == [1, 2, 3, 4]
+    assert _versions(db) == [1, 2, 3, 4, 5]
     assert db.fetchone("SELECT COUNT(*) AS c FROM provider_raw_responses")["c"] == 0
 
 
@@ -111,8 +111,8 @@ def test_migration_4_queue_table_is_additive_and_rollback_safe(tmp_path):
     with db.transaction(immediate=True) as conn:
         conn.execute("DROP TABLE pool_evaluation_queue")
         conn.execute("DELETE FROM schema_migrations WHERE version = 4")
-    assert _versions(db) == [1, 2, 3]
+    assert _versions(db) == [1, 2, 3, 5]
     assert db.fetchone("SELECT COUNT(*) AS c FROM pool_discovery")["c"] == 1
     db.migrate()
-    assert _versions(db) == [1, 2, 3, 4]
+    assert _versions(db) == [1, 2, 3, 4, 5]
     assert db.fetchone("SELECT COUNT(*) AS c FROM pool_evaluation_queue")["c"] == 0

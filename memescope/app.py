@@ -127,6 +127,20 @@ def create_app(config: Config | None = None, *, start_background: bool | None = 
         cfg = request.app.state.config
         return {
             "paper_trading_only": True,
+            "simulation_label": "SIMULATED_PAPER",
+            "pnl_label": "SIMULATED_PAPER_PNL",
+            "live_paper": {
+                "enabled": bool(cfg.live_paper.enabled),
+                "paper_only": True,
+                "require_order_quotes": bool(cfg.live_paper.require_order_quotes),
+                "banner": cfg.live_paper.banner,
+            },
+            "quote": {
+                "enabled": bool(cfg.quote.enabled),
+                "provider": "readonly_quote_v2",
+                "single_get_no_retries": True,
+                "note": "Optional read-only quote for paper sizing; not an executed trade.",
+            },
             "provider": {
                 "name": svc.provider.name,
                 "synthetic": bool(svc.provider.synthetic),

@@ -510,3 +510,87 @@ def test_pool_refresh_uses_documented_endpoint_and_respects_request_budget():
     assert zero_budget.requests_used == 0
     assert zero_budget.snapshots == []
     assert "POOL_REFRESH_REQUEST_BUDGET_EXHAUSTED" in zero_budget.errors
+
+
+def test_unique_traders_and_decimals_map_with_provenance_and_missing_stays_unknown():
+    pool = make_pool("UT")
+    pool["data"]["attributes"]["transactions"]["h24"]["unique_traders"] = 37
+    pool["included"][0]["attributes"]["decimals"] = 6
+    provider = GeckoTerminalReadOnlyProvider(
+        gecko_config(ohlcv_pools_per_scan=0, max_retries=0),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=new_pools_payload(pool))
+        ),
+    )
+    batch = run(provider.fetch("solana", 20, FIXED_NOW))
+    assert batch.errors == []
+    snapshot = batch.snapshots[0]
+    traders = snapshot.fields["unique_traders_h24"]
+    assert traders.value == 37
+    assert traders.verified is True
+    assert traders.source == "geckoterminal_keyless"
+    assert traders.endpoint == "/networks/solana/new_pools"
+    assert traders.pair_address == snapshot.pair_address
+    assert traders.observed_at == FIXED_NOW
+    assert traders.raw_hash == batch.raw_responses[0]["sha256"]
+    assert "unique_traders" in (traders.note or "")
+    assert "not a cross-pool unique-wallet total" in (traders.note or "")
+    assert "not proof of wash trading" in (traders.note or "")
+    assert "unique_wallets" not in snapshot.fields
+    assert "estimated_price_impact_pct" not in snapshot.fields
+    assert snapshot.fields["base_token_decimals"].value == 6
+    assert snapshot.raw["base_token"]["decimals"] == 6
+
+    missing_pool = make_pool("UTM")
+    missing_provider = GeckoTerminalReadOnlyProvider(
+        gecko_config(ohlcv_pools_per_scan=0, max_retries=0),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=new_pools_payload(missing_pool))
+        ),
+    )
+    missing_batch = run(missing_provider.fetch("solana", 20, FIXED_NOW))
+    missing_snapshot = missing_batch.snapshots[0]
+    assert "unique_traders_h24" not in missing_snapshot.fields
+    assert "base_token_decimals" not in missing_snapshot.fields
+    assert "unique_wallets" not in missing_snapshot.fields
+
+    for tag, bad_value in (("BNA", -1), ("BNB", "not-a-count"), ("BNC", 1.5), ("BND", True)):
+        bad_pool = make_pool(tag)
+        bad_pool["data"]["attributes"]["transactions"]["h24"]["unique_traders"] = bad_value
+        bad_provider = GeckoTerminalReadOnlyProvider(
+            gecko_config(ohlcv_pools_per_scan=0, max_retries=0),
+            transport=httpx.MockTransport(
+                lambda request, payload=new_pools_payload(bad_pool): httpx.Response(200, json=payload)
+            ),
+        )
+        bad_batch = run(bad_provider.fetch("solana", 20, FIXED_NOW))
+        assert "unique_traders_h24" not in bad_batch.snapshots[0].fields
+        assert any("INVALID_UNIQUE_TRADERS_H24" in error for error in bad_batch.errors)
+
+    null_pool = make_pool("UTNull")
+    null_pool["data"]["attributes"]["transactions"]["h24"]["unique_traders"] = None
+    null_provider = GeckoTerminalReadOnlyProvider(
+        gecko_config(ohlcv_pools_per_scan=0, max_retries=0),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=new_pools_payload(null_pool))
+        ),
+    )
+    null_batch = run(null_provider.fetch("solana", 20, FIXED_NOW))
+    assert "unique_traders_h24" not in null_batch.snapshots[0].fields
+    assert not any("UNIQUE_TRADERS" in error for error in null_batch.errors)
+
+
+def test_null_reserve_in_usd_remains_missing_liquidity_and_null_market_cap_not_claimed():
+    pool = make_pool("NullLiq", liquidity=None)
+    assert pool["data"]["attributes"]["market_cap_usd"] is None
+    provider = GeckoTerminalReadOnlyProvider(
+        gecko_config(ohlcv_pools_per_scan=0, max_retries=0),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=new_pools_payload(pool))
+        ),
+    )
+    batch = run(provider.fetch("solana", 20, FIXED_NOW))
+    snapshot = batch.snapshots[0]
+    assert "liquidity_usd" not in snapshot.fields
+    assert "market_cap_usd" not in snapshot.fields
+    assert any("INVALID_OR_MISSING_LIQUIDITY" in error for error in batch.errors)

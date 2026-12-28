@@ -12,6 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+DEFAULT_QUOTE_BASE_URL = "https://api.jup.ag/" + "swap/v2"
+LIVE_PAPER_BANNER = "LIVE READ-ONLY MARKET DATA - PAPER TRADING SIMULATED ONLY"
 _HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 
@@ -76,6 +78,8 @@ KNOWN_RISK_FIELDS = {
     "buys_24h",
     "sells_24h",
     "wash_trade_repeat_ratio",
+    "unique_traders_h24",
+    "base_token_decimals",
 }
 
 
@@ -328,6 +332,39 @@ class MintAuthorityRpcConfig(BaseModel):
 SolanaRpcConfig = MintAuthorityRpcConfig
 
 
+class QuoteConfig(BaseModel):
+    """Optional keyless read-only order quote source for simulated paper sizing."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    enabled: bool = False
+    base_url: str = DEFAULT_QUOTE_BASE_URL
+    timeout_seconds: float = Field(default=8.0, gt=0, le=60)
+    max_requests_per_minute: int = Field(default=30, ge=1, le=30)
+    min_interval_seconds: float = Field(default=2.0, ge=0.0, le=60)
+    notes: str = (
+        "Optional read-only quote source; keyless, single GET, no API key or auth header, "
+        "no transaction submission. A quote is not an executed trade or guaranteed fill."
+    )
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str) -> str:
+        return _validate_https_base_url(value)
+
+
+class LivePaperConfig(BaseModel):
+    """Explicit live-data paper mode; default remains disabled/offline."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    enabled: bool = False
+    paper_only: Literal[True] = True
+    require_order_quotes: Literal[True] = True
+    banner: str = LIVE_PAPER_BANNER
+    notes: str = "Live read-only data may be enabled explicitly; fills and PnL remain simulated."
+
+
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -339,6 +376,8 @@ class Config(BaseModel):
     dexscreener: DexScreenerConfig = Field(default_factory=DexScreenerConfig)
     geckoterminal: GeckoTerminalConfig = Field(default_factory=GeckoTerminalConfig)
     mint_authority_rpc: MintAuthorityRpcConfig = Field(default_factory=MintAuthorityRpcConfig)
+    quote: QuoteConfig = Field(default_factory=QuoteConfig)
+    live_paper: LivePaperConfig = Field(default_factory=LivePaperConfig)
     data_mode: Literal["demo", "dexscreener", "geckoterminal"] = "demo"
     config_path: str = ""
 
@@ -509,6 +548,24 @@ def load_config(path: str | Path | None = None, environ: dict[str, str] | None =
     if "MEMESCOPE_MINT_AUTHORITY_RPC_TIMEOUT_SECONDS" in env:
         rpc_raw["timeout_seconds"] = float(env["MEMESCOPE_MINT_AUTHORITY_RPC_TIMEOUT_SECONDS"])
     data["mint_authority_rpc"] = rpc_raw
+
+    live_raw = dict(data.get("live_paper") or {})
+    if "MEMESCOPE_LIVE_PAPER_ENABLED" in env:
+        live_raw["enabled"] = _parse_bool(env["MEMESCOPE_LIVE_PAPER_ENABLED"])
+    data["live_paper"] = live_raw
+
+    quote_raw = dict(data.get("quote") or {})
+    if "MEMESCOPE_QUOTE_ENABLED" in env:
+        quote_raw["enabled"] = _parse_bool(env["MEMESCOPE_QUOTE_ENABLED"])
+    if "MEMESCOPE_QUOTE_BASE_URL" in env:
+        quote_raw["base_url"] = env["MEMESCOPE_QUOTE_BASE_URL"].strip()
+    if "MEMESCOPE_QUOTE_TIMEOUT_SECONDS" in env:
+        quote_raw["timeout_seconds"] = float(env["MEMESCOPE_QUOTE_TIMEOUT_SECONDS"])
+    if "MEMESCOPE_QUOTE_MAX_REQUESTS_PER_MINUTE" in env:
+        quote_raw["max_requests_per_minute"] = int(env["MEMESCOPE_QUOTE_MAX_REQUESTS_PER_MINUTE"])
+    if "MEMESCOPE_QUOTE_MIN_INTERVAL_SECONDS" in env:
+        quote_raw["min_interval_seconds"] = float(env["MEMESCOPE_QUOTE_MIN_INTERVAL_SECONDS"])
+    data["quote"] = quote_raw
 
     config = Config.model_validate(data)
     if config.llm.enabled is not False:

@@ -40,6 +40,8 @@ def main() -> int:
         Timer(1.0, lambda: webbrowser.open(url)).start()
     print(f"MemeScope Paper Lab (PAPER ONLY) at {url}")
     print(f"Data mode: {config.data_mode}; demo data is synthetic when enabled.")
+    if config.live_paper.enabled:
+        print(config.live_paper.banner)
     uvicorn.run(app, host=config.app.bind_host, port=config.app.bind_port, log_level="info")
     return 0
 

@@ -339,6 +339,28 @@ MIGRATIONS: list[tuple[int, str]] = [
             ON pool_evaluation_queue(chain, pool_address);
         """,
     ),
+    (
+        5,
+        """
+        ALTER TABLE orders ADD COLUMN signal_key TEXT;
+        ALTER TABLE orders ADD COLUMN execution_label TEXT NOT NULL DEFAULT 'SIMULATED_PAPER';
+        ALTER TABLE orders ADD COLUMN fill_result TEXT NOT NULL DEFAULT 'UNKNOWN';
+        ALTER TABLE orders ADD COLUMN quote_source TEXT;
+        ALTER TABLE orders ADD COLUMN quote_status TEXT;
+        UPDATE orders SET fill_result = CASE
+            WHEN status IN ('FILLED', 'PARTIAL') THEN 'FILLED'
+            WHEN status = 'BLOCKED' THEN 'UNFILLED'
+            ELSE 'REJECTED'
+        END
+        WHERE fill_result = 'UNKNOWN';
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_signal_key
+            ON orders(signal_key) WHERE signal_key IS NOT NULL;
+        ALTER TABLE trades ADD COLUMN execution_label TEXT NOT NULL DEFAULT 'SIMULATED_PAPER';
+        ALTER TABLE positions ADD COLUMN execution_label TEXT NOT NULL DEFAULT 'SIMULATED_PAPER';
+        ALTER TABLE ledger ADD COLUMN execution_label TEXT NOT NULL DEFAULT 'SIMULATED_PAPER';
+        ALTER TABLE equity_marks ADD COLUMN execution_label TEXT NOT NULL DEFAULT 'SIMULATED_PAPER';
+        """,
+    ),
 ]
 
 

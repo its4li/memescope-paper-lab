@@ -86,12 +86,15 @@ class Scanner:
         mint_account_source: Any | None = None,
         mint_source: Any | None = None,
         smoke_mode: bool = False,
+        quote_source: Any | None = None,
     ):
         self.db = db
         self.config = config
         self.provider = provider
         self.risk = risk
         self.paper = paper
+        if quote_source is not None:
+            self.paper.set_quote_source(quote_source, require_live_quotes=True)
         self.smoke_mode = bool(smoke_mode)
         chosen_source = mint_account_source if mint_account_source is not None else mint_source
         rpc_config = config.mint_authority_rpc
@@ -1396,21 +1399,38 @@ class Scanner:
                 assessment_id = assessment_ids.get(snapshot_id) if snapshot_id is not None else None
                 # Equity mark is taken BEFORE any exit decision, so the drawdown series
                 # reflects the mark the decision was made on.
+                exit_quote_context: dict[str, Any] | None = None
                 view = self.paper.open_position_view(now, latest_price=None)
                 if snapshot is not None and view is not None:
-                    quote, liquidity, issue = self.paper.fresh_quote(
-                        snapshot, now,
-                        expected_chain=position["chain"],
-                        expected_token_address=position["token_address"],
-                        expected_pair_address=position["pair_address"],
-                    )
-                    if not issue and quote is not None and liquidity is not None:
-                        view = self.paper.open_position_view(
-                            now,
-                            latest_price=float(quote),
-                            latest_liquidity=float(liquidity),
-                            quote_observed_at=to_iso(snapshot.fields["price_usd"].observed_at),
+                    if self.paper.require_live_quotes:
+                        exit_quote_context = self.paper.fetch_exit_quote(
+                            now=now, snapshot=snapshot, position=position
                         )
+                        if (
+                            exit_quote_context.get("ok")
+                            and exit_quote_context.get("price") is not None
+                            and exit_quote_context.get("liquidity") is not None
+                        ):
+                            view = self.paper.open_position_view(
+                                now,
+                                latest_price=float(exit_quote_context["price"]),
+                                latest_liquidity=float(exit_quote_context["liquidity"]),
+                                quote_observed_at=str(exit_quote_context.get("observed_at") or to_iso(now)),
+                            )
+                    else:
+                        quote, liquidity, issue = self.paper.fresh_quote(
+                            snapshot, now,
+                            expected_chain=position["chain"],
+                            expected_token_address=position["token_address"],
+                            expected_pair_address=position["pair_address"],
+                        )
+                        if not issue and quote is not None and liquidity is not None:
+                            view = self.paper.open_position_view(
+                                now,
+                                latest_price=float(quote),
+                                latest_liquidity=float(liquidity),
+                                quote_observed_at=to_iso(snapshot.fields["price_usd"].observed_at),
+                            )
                 equity = self.paper.mark_equity(now, view)
                 if equity.get("available"):
                     last_mark = self.db.fetchone(
@@ -1442,6 +1462,7 @@ class Scanner:
                 result = self.paper.evaluate_open_position(
                     now=now, snapshot=snapshot, decision=decision,
                     assessment_id=assessment_id, snapshot_id=snapshot_id,
+                    exit_quote=exit_quote_context,
                 )
                 if result is not None:
                     paper_results.append(result.serializable())

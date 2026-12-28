@@ -112,6 +112,51 @@ by provider`, first page only, up to 20 pools, recent 48h window; not complete S
   CoinGecko API Terms before extended use; keyless endpoints share an IP-based pool of about 5 calls/minute
   and are not intended for production or scheduled high-frequency polling.
 
+### Live-data paper mode (explicit start, read-only data, simulated trading)
+
+```bash
+python -m memescope.live --live-data --paper --scans 1
+python -m memescope.live --live-data --paper --quote --scans 1
+# equivalent: python -m memescope.collect --live-data --paper [--quote] [--scans N]
+```
+
+`--live-data` and `--paper` must be given together; without them the application, default config, and
+test suite stay offline/synthetic. Starting live-paper mode sets `data_mode=geckoterminal`,
+`geckoterminal.enabled=true`, and `live_paper.enabled=true`, prints
+`LIVE READ-ONLY MARKET DATA - PAPER TRADING SIMULATED ONLY`, then runs the same bounded foreground
+collection and paper simulator. Every order row carries `execution_label=SIMULATED_PAPER`,
+`fill_result`, `quote_source`, `quote_status`, and a deterministic unique `signal_key`; trades, positions,
+ledger rows, equity marks, journal views, dashboard/API summaries, and execution results are labelled
+simulated, with PnL labelled `SIMULATED_PAPER_PNL`. Replaying the same signal (same side, identity,
+snapshot/assessment, reason/exit reason, requested size or quantity) returns the existing order instead of
+creating a duplicate, including after a restart (enforced by a unique index and a race-safe insert).
+
+`live_paper.require_order_quotes=true` (literal) means a live-paper fill is never fabricated from a
+snapshot mid-price: the engine requires a trustworthy size quote for the intended order (USDC input for
+buys, the stored position raw amount for sells) plus verified `base_token_decimals`. If the quote is
+disabled, rate-limited, times out, malformed, mismatched, or decimals are unknown, the order is stored as
+`BLOCKED` / unfilled (`fill_result=UNFILLED`, `quote_status=UNKNOWN`) and no cash,
+position, trade, or ledger change occurs. Existing exit rules only are used (`STOP_LOSS`,
+`RISK_DETERIORATION`, `TAKE_PROFIT`, `QUOTE_UNAVAILABLE`); an unavailable exit quote produces a blocked
+UNFILLED sell row with the position left open. The configured fee/slippage/partial-fill model is applied
+on top of the quote, and the quote is never mapped into the risk engine's
+`estimated_price_impact_pct` (that critical field stays absent/UNKNOWN under live provider data).
+
+**Optional keyless quote source (`quote`, disabled by default).** Documented contract checked before
+implementation: `https://developers.jup.ag/docs/swap` and
+`https://developers.jup.ag/docs/api-reference/swap/order` — Jupiter Swap API V2 base
+`https://api.jup.ag/swap/v2`; `GET /swap/v2/order?inputMint=...&outputMint=...&amount=...` without a
+`taker` returns a quote with `transaction: null`; no API key or auth header; keyless limit is about 0.5
+requests/second. The adapter sends one sequential GET per quote with no retries, no auth/API-key header,
+a local 30/minute and 2-second minimum interval limiter, validated HTTPS base URL (no userinfo/query/
+fragment), and suppresses HTTP client URL logging. Only the fixed provider label `readonly_quote_v2` and
+normalized quote fields (`inAmount`, `outAmount`, `feeBps`, `priceImpact` as percentage points, `router`,
+`requestId`, raw response SHA-256) are persisted; the configured base URL, hostname, path, and any URL
+secrets never enter logs, errors, snapshots, order details, or SQLite. A quote is a read-only sizing aid,
+never an executed trade, a transaction broadcast, or a guaranteed fill; the response's `transaction` is
+ignored. The paper balance model treats 1 USDC ≈ 1 USD for sizing, which is a documented simulation
+assumption, not a guarantee.
+
 ### Bounded forward paper-data collection (manual start, clean stop)
 
 ```bash
@@ -148,8 +193,7 @@ recovery, provider outage handling, backtest timestamp ordering, ledger reconcil
 static proof that no transaction-submitting code path exists. It also covers the GeckoTerminal adapter with
 mocked HTTP transports (rate budget, 429/Retry-After, bounded 5xx retries, 4xx, malformed JSON, incomplete
 pools, duplicate pools, page/limit caps, malformed/future OHLCV candles), raw-response provenance and
-`first_seen_at` immutability, migrations 1→4 and rollback, point-in-time provider replay, baseline/cost
-math, chronological segments, marked-to-market drawdown, exposure, and evidence-viability thresholds. New
+`first_seen_at` immutability, migrations 1→5, point-in-time provider replay, baseline/cost math, chronological segments, marked-to-market drawdown, exposure, and evidence-viability thresholds. New
 offline tests cover the one-shot smoke summary, live-vs-synthetic labeling, missing/invalid fields,
 malformed JSON, timeouts, 429 without retry, duplicate pools, UTC timestamps, clean bounded-collection stop,
 provider request-limit enforcement, provider status fields, default 12-pool cap queueing, configured-cap
@@ -160,7 +204,18 @@ reports, LP amount fail-closed rules, SPL mint account parsing and read-only RPC
 smoke and normal-scanner RPC lookup capping (at most 12 selected evaluations, zero when disabled, none for
 deferred/overflow pools), fixed-label RPC credential redaction across snapshots/rows/logs/exceptions,
 JSON-RPC envelope/account validation, and global request-budget coverage across new_pools + pending
-refreshes + multiple OHLCV endpoints and retries without making network calls.
+refreshes + multiple OHLCV endpoints and retries without making network calls. Additional live-paper
+tests use MockTransport fixtures only (no live provider or RPC calls) and cover the 12-pool cap before
+enrichment with zero deferred lookups, GeckoTerminal rate limiting, null `reserve_in_usd` and null
+`market_cap_usd`, `unique_traders_h24` validation/provenance (including missing/invalid staying unknown),
+quote-derived simulated buy/sell sizing with fee and slippage accounting and ledger reconciliation,
+partial fills quoting only the filled size, quote-unavailable/disabled/unknown-decimals orders recorded
+unfilled/unknown without mid-price fabrication, existing stop-loss/risk-deterioration/take-profit exits
+driven only by live quotes, blocked exit quotes leaving positions open, idempotent order replay across a
+file-database restart, zero-trade/no-signal outcomes with explicit rejection reasons (for example 12 pools
+rejected `PAIR_TOO_NEW` under the 5-minute age rule), quote base-URL secrets never appearing in logs,
+errors, order details, or SQLite, and static security tests proving the buy/sell path cannot sign or
+broadcast and that the RPC guard remains active.
 
 ## Architecture
 
@@ -175,7 +230,8 @@ refreshes + multiple OHLCV endpoints and retries without making network calls.
 | `memescope/backtest.py` | Isolated in-memory historical simulator with strict timestamp ordering |
 | `memescope/scanner.py` | Rate-limited scan coordinator with lease, bounded coverage/queue rotation, and DB audit |
 | `memescope/smoke.py` | One-shot keyless GeckoTerminal read-only smoke command and compact audit summary |
-| `memescope/collect.py` | Manually started bounded forward paper-data collection command with clean stop |
+| `memescope/collect.py` | Manually started bounded forward paper-data collection command with clean stop and `--live-data --paper [--quote]` |
+| `memescope/live.py` | Explicit `--live-data --paper` CLI alias that delegates to `memescope.collect` |
 | `memescope/services.py` | Application wiring, provider status, views, backtest persistence, exports |
 | `memescope/app.py` | FastAPI routes, security headers, local static UI serving |
 | `memescope/templates/`, `memescope/static/` | Persian RTL dashboard |
@@ -321,13 +377,23 @@ Implemented adapter behavior (no API key, no sign-up, read-only GET only):
   delay, capped at 10 seconds. 4xx (other than 429) and malformed JSON are not retried. Failures are
   recorded in the batch errors and raw-response audit table; missing values are never filled in.
 - **Discovery fields mapped:** `price_usd` (base_token_price_usd), `liquidity_usd` (reserve_in_usd),
-  `volume_24h_usd`, `buys_24h`, `sells_24h`, `pair_created_at` (pool_created_at). Base/quote token
-  identities come from the documented `include=base_token,quote_token` data. Everything else is missing.
+  `volume_24h_usd`, `buys_24h`, `sells_24h`, `pair_created_at` (pool_created_at),
+  `unique_traders_h24` (optional `transactions.h24.unique_traders`, documented as an integer or null),
+  and `base_token_decimals` (optional documented token metadata `decimals`, used only for quote sizing,
+  not a risk metric). `unique_traders_h24` is its own validated non-negative integer field with field
+  provenance; when missing/null/invalid it stays absent (`UNKNOWN`, never coerced to zero) and is never
+  substituted for `unique_wallets`. It is a single-pool 24h trader count, **not** a cross-pool unique-wallet
+  total and **not** proof of wash trading. `reserve_in_usd: null` remains missing critical liquidity
+  (`INVALID_OR_MISSING_LIQUIDITY`); liquidity is never inferred from price, volume, or market cap, and
+  `market_cap_usd` is not claimed or mapped when null. Base/quote token identities come from the documented
+  `include=base_token,quote_token` data. Everything else is missing.
 - **Fail-closed consequence:** GeckoTerminal `new_pools` does not provide verifiable LP lock/burn,
   top-10 holder concentration, unique-wallet counts, wash-trade repeat ratios, or estimated $1k price
   impact. Those critical fields stay absent, so the deterministic risk engine marks real GeckoTerminal
   pools `HOLD_INSUFFICIENT_DATA` and opens no forward paper trade unless additional verified evidence is
-  wired. That is intentional: no critical value is guessed.
+  wired. Unavailable holder concentration, LP lock/burn, wash ratio, mint/freeze authority, and price-impact
+  evidence stay UNKNOWN/HOLD; market aggregates (including `unique_traders_h24`, volume, or price) are
+  never substituted for them. That is intentional: no critical value is guessed.
 - **Optional SPL mint/freeze authority evidence:** `memescope/solana_mint.py` contains a pure-Python SPL
   mint account parser and a replaceable read-only `getAccountInfo` source. The guarded config namespace is
   `mint_authority_rpc` (environment overrides `MEMESCOPE_MINT_AUTHORITY_RPC_ENABLED`,
@@ -376,9 +442,12 @@ All limits and env names are in `config/demo.yaml` and `.env.example`.
   `candle_at`, interval, OHLCV, local `observed_at` (fetch time), provider, pool/token, and synthetic flag.
   OHLCV never inserts a `pool_discovery` row and never sets `first_seen_at`.
 - **Migrations:** migration 3 (`provider_raw_responses`, `pool_discovery`, `ohlcv_candles`,
-  `evaluation_runs`) and migration 4 (`pool_evaluation_queue`) are additive only; prior tables and rows are
-  untouched. Rollback = restore the pre-migration database backup, or drop the new tables and remove the
-  corresponding migration marker (tested); no prior row is rewritten. Migrations run automatically and
+  `evaluation_runs`), migration 4 (`pool_evaluation_queue`), and migration 5 (`orders.signal_key` +
+  unique partial index, `fill_result`, `quote_source`, `quote_status`, and `execution_label` simulation
+  labels on orders/trades/positions/ledger/equity_marks) are additive only; prior rows are preserved and
+  backfilled with `SIMULATED_PAPER` labels, and existing order `fill_result` is derived from its status.
+  Rollback = restore the pre-migration database backup, or drop/reverse the added schema and remove the
+  corresponding migration marker (tested for migrations 3 and 4); migrations run automatically and
   idempotently on startup.
 - **Point-in-time replay:** `build_provider_replay_bars` requires a locally stored discovery snapshot with
   `observed_at <= decision time` (same chain, pool, token, provider and synthetic label); discovery field
@@ -579,4 +648,10 @@ closed-trades-only drawdown is kept alongside it under `closed_trades_only_max_d
 - The default per-scan evaluation cap is 12; a full 20-pool `new_pools` page defers the remainder to the
   bounded queue for later scans rather than truncating or dropping it.
 - The app has no authentication layer; non-loopback binding is refused, not exposed.
+- Live-paper mode is paper-only and read-only: it never signs, broadcasts, or uses a wallet, and no
+  live-data smoke test was run in this repository change (all automated tests use fixtures/MockTransport).
+  The order quote source is optional and disabled by default; when enabled in live-paper mode, missing or
+  untrustworthy quotes leave paper orders unfilled/UNKNOWN rather than filling from mid-price. Quotes are
+  not executed trades or guaranteed fills, paper PnL is simulated, and nothing here is a profitability or
+  real-money-readiness claim.
 - No LLM, wallet, private key, exchange credential, or live execution path exists.

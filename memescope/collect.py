@@ -14,6 +14,7 @@ from memescope.db import Database
 from memescope.models import ensure_utc, to_iso, utcnow
 from memescope.paper import PaperEngine
 from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
+from memescope.providers.quote import ReadOnlyQuoteProvider
 from memescope.risk import RiskEngine
 from memescope.scanner import Scanner
 from memescope.smoke import SMOKE_COVERAGE_LIVE, SMOKE_COVERAGE_SYNTHETIC, redact_error
@@ -173,7 +174,16 @@ def build_live_scanner(config: Config, *, db_path: str | None = None) -> Scanner
     path = db_path or config.app.database_path
     db = Database(path)
     provider = GeckoTerminalReadOnlyProvider(config.geckoterminal)
-    paper = PaperEngine(db, config)
+    live_paper_enabled = bool(getattr(config, "live_paper", None) and config.live_paper.enabled)
+    quote_source = None
+    if live_paper_enabled and config.quote.enabled:
+        quote_source = ReadOnlyQuoteProvider(config.quote)
+    paper = PaperEngine(
+        db,
+        config,
+        quote_source=quote_source,
+        require_live_quotes=live_paper_enabled,
+    )
     paper.ensure_portfolio(utcnow())
     risk = RiskEngine(config)
     return Scanner(db=db, config=config, provider=provider, risk=risk, paper=paper)
@@ -196,13 +206,36 @@ def main(argv: list[str] | None = None) -> int:
         help="Seconds between scans; can only lengthen the configured conservative cadence",
     )
     parser.add_argument("--db", default=None, help="Optional SQLite database path override")
+    parser.add_argument(
+        "--live-data",
+        action="store_true",
+        help="Explicitly use live read-only public GeckoTerminal data",
+    )
+    parser.add_argument(
+        "--paper",
+        action="store_true",
+        help="Explicitly simulate paper-only trading (no wallet or real orders)",
+    )
+    parser.add_argument(
+        "--quote",
+        action="store_true",
+        help="Enable the optional keyless read-only order quote source for paper sizing",
+    )
     args = parser.parse_args(argv)
     try:
         if not 1 <= args.scans <= MAX_BOUNDED_SCANS:
             raise ValueError(f"--scans must be between 1 and {MAX_BOUNDED_SCANS}")
+        if bool(args.live_data) != bool(args.paper):
+            raise ValueError("--live-data and --paper must be used together")
         config = load_config()
         if args.db:
             config.app.database_path = str(resolve_database_path(Path(args.db).expanduser()))
+        if args.live_data and args.paper:
+            config.data_mode = "geckoterminal"
+            config.geckoterminal.enabled = True
+            config.live_paper.enabled = True
+        if args.quote:
+            config.quote.enabled = True
         config.ensure_safe_mode()
         if config.data_mode != "geckoterminal" or not config.geckoterminal.enabled:
             raise ValueError(
@@ -214,6 +247,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--interval cannot be negative")
             interval = max(interval, int(args.interval))
         scanner = build_live_scanner(config)
+        if config.live_paper.enabled:
+            print(config.live_paper.banner)
         collector = BoundedCollector(
             scanner=scanner,
             max_scans=args.scans,
