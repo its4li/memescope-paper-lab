@@ -48,7 +48,7 @@ mint_authority_rpc:
   # Optional explicit, read-only Solana JSON-RPC getAccountInfo source for base
   # mint/freeze authorities. No default endpoint is assumed; enabling requires
   # an explicit URL. No API key, auth header, or retries are sent. The raw URL
-  # stays in memory; only a credential-free provider origin is persisted.
+  # stays in memory; only the fixed safe provider label configured_rpc is persisted.
   enabled: false
   url: ""
   timeout_seconds: 10

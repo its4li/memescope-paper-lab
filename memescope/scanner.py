@@ -96,17 +96,15 @@ class Scanner:
         chosen_source = mint_account_source if mint_account_source is not None else mint_source
         rpc_config = config.mint_authority_rpc
         rpc_explicitly_configured = bool(rpc_config.enabled and rpc_config.url)
-        if self.smoke_mode and not rpc_explicitly_configured:
+        if not rpc_explicitly_configured:
             self.mint_account_source = None
         elif chosen_source is not None:
             self.mint_account_source = chosen_source
-        elif rpc_explicitly_configured:
+        else:
             self.mint_account_source = SolanaRpcGetAccountInfoSource(
                 rpc_config.url,
                 timeout_seconds=rpc_config.timeout_seconds,
             )
-        else:
-            self.mint_account_source = None
         self._owner = f"{id(self)}:{uuid.uuid4().hex}"
 
     def _lease_ttl_seconds(self) -> int:
@@ -919,14 +917,6 @@ class Scanner:
                 current_failures: dict[str, str] = {}
                 for snapshot_index in range(len(current_snapshots)):
                     snapshot = current_snapshots[snapshot_index]
-                    if not self.smoke_mode:
-                        snapshot = await self._enrich_snapshot_authorities(
-                            snapshot,
-                            now,
-                            authority_cache,
-                            authority_stats,
-                        )
-                        current_snapshots[snapshot_index] = snapshot
                     try:
                         with self.db.transaction(immediate=True) as conn:
                             self._record_pool_discovery(conn, snapshot, scan_id, now)
@@ -1075,9 +1065,6 @@ class Scanner:
                             if refreshed.token_address != str(row["token_address"]):
                                 refresh_failures[key] = "REFRESH_TOKEN_MISMATCH"
                                 continue
-                            refreshed = await self._enrich_snapshot_authorities(
-                                refreshed, now, authority_cache, authority_stats
-                            )
                             try:
                                 with self.db.transaction(immediate=True) as conn:
                                     self._record_pool_discovery(conn, refreshed, scan_id, now)
@@ -1165,10 +1152,6 @@ class Scanner:
                         decision_mode = (
                             "REFRESH_FAILED_FALLBACK" if failure_reason else "STORED_FALLBACK"
                         )
-                        if not self.smoke_mode:
-                            snapshot = await self._enrich_snapshot_authorities(
-                                snapshot, now, authority_cache, authority_stats
-                            )
                         try:
                             with self.db.transaction(immediate=True) as conn:
                                 snapshot_id = self._insert_snapshot_version(conn, scan_id, snapshot)
@@ -1180,7 +1163,7 @@ class Scanner:
                             continue
                     if snapshot is None or snapshot_id is None:
                         continue
-                    if self.smoke_mode:
+                    if self.mint_account_source is not None:
                         snapshot = await self._enrich_snapshot_authorities(
                             snapshot, now, authority_cache, authority_stats
                         )

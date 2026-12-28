@@ -19,6 +19,7 @@ from memescope.risk import RiskEngine
 from memescope.scanner import Scanner
 from memescope.solana_mint import (
     DEFAULT_RPC_SOURCE_NAME,
+    SAFE_RPC_ENDPOINT_LABEL,
     SPL_TOKEN_PROGRAM_ID,
     TOKEN_2022_PROGRAM_ID,
     MintAccountParseError,
@@ -232,7 +233,8 @@ def test_rpc_get_account_info_is_single_readonly_request_without_auth():
     assert result.data == account_data
     assert result.slot == 12345
     assert result.source == DEFAULT_RPC_SOURCE_NAME
-    assert result.endpoint == "https://rpc.example.invalid"
+    assert result.endpoint == SAFE_RPC_ENDPOINT_LABEL
+    assert result.endpoint == "configured_rpc"
     assert result.observed_at == FIXED_NOW
 
 
@@ -430,11 +432,23 @@ def test_invalid_json_rpc_responses_remain_hold_and_never_verified_safe(config, 
     assert paper.get_open_position() is None
 
 
-def test_rpc_path_secret_never_reaches_database_snapshots_or_logs(config, caplog):
+@pytest.mark.parametrize(
+    ("raw_url", "secrets"),
+    [
+        ("https://fakehostsecret123.invalid", ("fakehostsecret123",)),
+        ("https://fakesubsecret456.rpc.example.invalid", ("fakesubsecret456",)),
+        ("https://rpc.example.invalid/v1/FAKEPATHSECRET789", ("FAKEPATHSECRET789",)),
+        (
+            "https://fakesubsecret456.rpc.example.invalid/v1/FAKEPATHSECRET789",
+            ("fakesubsecret456", "FAKEPATHSECRET789"),
+        ),
+    ],
+)
+def test_rpc_url_secrets_never_reach_database_snapshots_or_logs(
+    config, caplog, raw_url, secrets
+):
     import logging
 
-    secret = "FAKERPCPSECRET9988"
-    raw_url = f"https://rpc.example.invalid/v1/{secret}"
     config.mint_authority_rpc = MintAuthorityRpcConfig(enabled=True, url=raw_url)
     snapshot = _good_without_authorities()
     provider = _FixtureRefreshProvider(
@@ -450,14 +464,19 @@ def test_rpc_path_secret_never_reaches_database_snapshots_or_logs(config, caplog
 
     source = SolanaRpcGetAccountInfoSource(raw_url, transport=httpx.MockTransport(handler))
     assert source.url == raw_url
-    assert source.origin == "https://rpc.example.invalid"
+    assert source.endpoint == SAFE_RPC_ENDPOINT_LABEL
+    assert source.name == "configured_rpc"
+    for secret in secrets:
+        assert secret not in repr(source)
+    assert raw_url not in repr(source)
     db, paper, scanner = _build_scanner(config, provider, source)
     with caplog.at_level(logging.DEBUG):
         outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
     assert outcome.passed == 1
     assert len(requests_seen) == 1
-    assert requests_seen[0].url.path == f"/v1/{secret}"
-    assert secret not in caplog.text
+    assert str(requests_seen[0].url).startswith(raw_url)
+    for secret in secrets:
+        assert secret not in caplog.text
     assert raw_url not in caplog.text
 
     for row in db.fetchall("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"):
@@ -467,21 +486,31 @@ def test_rpc_path_secret_never_reaches_database_snapshots_or_logs(config, caplog
             for value in tuple(record):
                 if isinstance(value, (str, bytes)):
                     text = value.decode("utf-8", errors="ignore") if isinstance(value, bytes) else value
-                    assert secret not in text, (table, text)
+                    assert raw_url not in text, (table, text)
+                    for secret in secrets:
+                        assert secret not in text, (table, text)
 
     stored_row = db.fetchone("SELECT payload_json FROM snapshots ORDER BY id DESC LIMIT 1")
     stored = TokenSnapshot.model_validate(json.loads(stored_row["payload_json"]))
-    assert stored.fields["mint_authority"].endpoint == "https://rpc.example.invalid"
-    assert stored.raw["authority_evidence"]["endpoint"] == "https://rpc.example.invalid"
-    assert secret not in json.dumps(stored.serializable())
+    assert stored.fields["mint_authority"].endpoint == SAFE_RPC_ENDPOINT_LABEL
+    assert stored.fields["mint_authority"].source == "configured_rpc"
+    assert stored.raw["authority_evidence"]["endpoint"] == SAFE_RPC_ENDPOINT_LABEL
+    assert stored.raw["authority_evidence"]["source"] == "configured_rpc"
+    serialized = json.dumps(stored.serializable())
+    assert raw_url not in serialized
+    for secret in secrets:
+        assert secret not in serialized
     assert paper.get_open_position() is not None
 
 
 def test_rpc_error_message_with_url_path_does_not_leak_secret(config, caplog):
     import logging
 
-    secret = "FAKERPCERRORTOKEN4455"
-    raw_url = f"https://rpc.example.invalid/v1/{secret}"
+    subdomain_secret = "FAKERPCERRORSUB4455"
+    path_secret = "FAKERPCERRORPATH9090"
+    userinfo_secret = "FAKERPCERRORUI1122"
+    query_secret = "FAKERPCERRORQUERY3344"
+    raw_url = f"https://{subdomain_secret}.rpc.example.invalid/v1/{path_secret}"
     config.mint_authority_rpc = MintAuthorityRpcConfig(enabled=True, url=raw_url)
     snapshot = _good_without_authorities()
     provider = _FixtureRefreshProvider(
@@ -495,7 +524,14 @@ def test_rpc_error_message_with_url_path_does_not_leak_secret(config, caplog):
             json={
                 "jsonrpc": "2.0",
                 "id": 1,
-                "error": {"code": -32602, "message": f"invalid request to {raw_url} for {secret}"},
+                "error": {
+                    "code": -32602,
+                    "message": (
+                        f"invalid request to https://user:{userinfo_secret}@"
+                        f"{subdomain_secret}.rpc.example.invalid/v1/{path_secret}"
+                        f"?token={query_secret} for {path_secret}"
+                    ),
+                },
             },
         )
 
@@ -504,22 +540,30 @@ def test_rpc_error_message_with_url_path_does_not_leak_secret(config, caplog):
     with caplog.at_level(logging.DEBUG):
         outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
     assert outcome.held == 1
-    assert secret not in caplog.text
-    assert raw_url not in caplog.text
     stored_row = db.fetchone("SELECT payload_json FROM snapshots ORDER BY id DESC LIMIT 1")
     stored_text = str(stored_row["payload_json"])
-    assert secret not in stored_text
-    assert raw_url not in stored_text
     stored = TokenSnapshot.model_validate(json.loads(stored_text))
     assert stored.raw["authority_evidence"]["status"] == "RPC_ERROR"
     assert stored.raw["authority_evidence"]["verified"] is False
-    assert stored.raw["authority_evidence"]["endpoint"] == "https://rpc.example.invalid"
+    assert stored.raw["authority_evidence"]["endpoint"] == SAFE_RPC_ENDPOINT_LABEL
+    for secret in (subdomain_secret, path_secret, userinfo_secret, query_secret):
+        assert secret not in stored_text
+        assert secret not in caplog.text
+        assert secret not in stored.raw["authority_evidence"]["error"]
+    assert raw_url not in stored_text
+    assert raw_url not in caplog.text
     assert paper.get_open_position() is None
 
 
-def test_injected_fetch_endpoint_and_error_are_sanitized_to_origin(config):
-    secret = "INJECTEDFAKESECRET7788"
-    raw_url = f"https://rpc.example.invalid/v1/{secret}"
+def test_injected_fetch_endpoint_and_error_are_sanitized_to_fixed_label(config):
+    host_secret = "INJECTEDHOSTSECRET7788"
+    path_secret = "INJECTEDPATHSECRET7789"
+    ui_secret = "INJECTEDUISECRET7790"
+    query_secret = "INJECTEDQUERYSECRET7791"
+    raw_url = (
+        f"https://user:{ui_secret}@{host_secret}.rpc.example.invalid"
+        f"/v1/{path_secret}?token={query_secret}"
+    )
     snapshot = _good_without_authorities()
     provider = _FixtureRefreshProvider(
         [ProviderBatch(snapshots=[snapshot], errors=[], source="fixture", synthetic=True, requests_used=1)],
@@ -543,14 +587,61 @@ def test_injected_fetch_endpoint_and_error_are_sanitized_to_origin(config):
     outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
     assert outcome.held == 1
     stored_row = db.fetchone("SELECT payload_json FROM snapshots ORDER BY id DESC LIMIT 1")
-    assert secret not in stored_row["payload_json"]
-    assert raw_url not in stored_row["payload_json"]
-    stored = TokenSnapshot.model_validate(json.loads(stored_row["payload_json"]))
+    stored_text = str(stored_row["payload_json"])
+    stored = TokenSnapshot.model_validate(json.loads(stored_text))
     evidence = stored.raw["authority_evidence"]
     assert evidence["status"] == "RPC_ERROR"
-    assert evidence["endpoint"] == "https://rpc.example.invalid"
-    assert secret not in evidence["error"]
+    assert evidence["endpoint"] == SAFE_RPC_ENDPOINT_LABEL
+    for secret in (host_secret, path_secret, ui_secret, query_secret):
+        assert secret not in stored_text
+        assert secret not in evidence["error"]
+    assert raw_url not in stored_text
     assert paper.get_open_position() is None
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "secrets"),
+    [
+        (
+            "https://user:INVALIDUISECRET@bad..host/v1/INVALIDPATHSECRET?token=INVALIDQUERYSECRET",
+            ("INVALIDUISECRET", "INVALIDPATHSECRET", "INVALIDQUERYSECRET"),
+        ),
+        (
+            "https://INVALIDQUERYHOST.invalid/v1/INVALIDPATHSECRET?token=INVALIDQUERYSECRET",
+            ("INVALIDQUERYHOST", "INVALIDPATHSECRET", "INVALIDQUERYSECRET"),
+        ),
+        (
+            "https://INVALIDFRAGMENTHOST.invalid/v1/INVALIDPATHSECRET#INVALIDFRAGMENTSECRET",
+            ("INVALIDFRAGMENTHOST", "INVALIDPATHSECRET", "INVALIDFRAGMENTSECRET"),
+        ),
+        (
+            "https://INVALIDBADPORTHOST.invalid:not-a-port/v1/INVALIDPATHSECRET",
+            ("INVALIDBADPORTHOST", "INVALIDPATHSECRET"),
+        ),
+        (
+            "http://INVALIDSCHEMEHOST.invalid/v1/INVALIDPATHSECRET",
+            ("INVALIDSCHEMEHOST", "INVALIDPATHSECRET"),
+        ),
+        (
+            "https://INVALIDDOTDOTHOST.invalid/v1/../INVALIDPATHSECRET",
+            ("INVALIDDOTDOTHOST", "INVALIDPATHSECRET"),
+        ),
+    ],
+)
+def test_invalid_rpc_urls_never_echo_secrets_in_exceptions(raw_url, secrets):
+    with pytest.raises(ValidationError) as exc_info:
+        MintAuthorityRpcConfig(enabled=True, url=raw_url)
+    config_text = str(exc_info.value)
+    assert raw_url not in config_text
+    for secret in secrets:
+        assert secret not in config_text
+
+    with pytest.raises(ValueError) as source_exc:
+        SolanaRpcGetAccountInfoSource(raw_url)
+    source_text = str(source_exc.value)
+    assert raw_url not in source_text
+    for secret in secrets:
+        assert secret not in source_text
 
 
 class _FakeMintSource:
@@ -612,7 +703,15 @@ class _FixtureRefreshProvider:
         )
 
 
-def _build_scanner(config, provider, source):
+def _build_scanner(config, provider, source, *, enable_rpc: bool = True):
+    if (
+        enable_rpc
+        and source is not None
+        and not (config.mint_authority_rpc.enabled and config.mint_authority_rpc.url)
+    ):
+        config.mint_authority_rpc = MintAuthorityRpcConfig(
+            enabled=True, url="https://rpc.example.invalid"
+        )
     db = Database(":memory:")
     paper = PaperEngine(db, config)
     paper.ensure_portfolio(FIXED_NOW)
@@ -794,17 +893,20 @@ def test_pending_refresh_updates_authority_evidence_and_preserves_old_snapshot(c
     first = asyncio.run(scanner.run_scan(now=FIXED_NOW))
     assert first.coverage["evaluated"] == 1
     assert first.coverage["evaluated_pool_ids"] == [hold.pair_key]
+    assert [address for address, _ in source.calls] == [hold.token_address]
     old_row = db.fetchone(
         "SELECT * FROM snapshots WHERE scan_id = ? AND pair_address = ?",
         (first.scan_id, good.pair_address),
     )
     assert old_row is not None
     old_stored = TokenSnapshot.model_validate(json.loads(old_row["payload_json"]))
-    assert old_stored.fields["mint_authority"].value == "revoked"
+    assert "mint_authority" not in old_stored.fields
+    assert "authority_evidence" not in old_stored.raw
 
     second_time = FIXED_NOW + timedelta(seconds=200)
     second = asyncio.run(scanner.run_scan(now=second_time))
     assert second.coverage["refreshed_pool_ids"] == [good.pair_key]
+    assert [address for address, _ in source.calls] == [hold.token_address, good.token_address]
     assert any(item[0] == "refresh" for item in provider.calls)
     new_row = db.fetchone(
         "SELECT * FROM snapshots WHERE scan_id = ? AND pair_address = ?",
@@ -868,12 +970,14 @@ def test_fallback_path_with_rpc_error_marks_authority_unverified_and_fails_close
     db, paper, scanner = _build_scanner(config, provider, source)
     first = asyncio.run(scanner.run_scan(now=FIXED_NOW))
     assert first.coverage["evaluated_pool_ids"] == [hold.pair_key]
+    assert [address for address, _ in source.calls] == [hold.token_address]
     old_row = db.fetchone(
         "SELECT * FROM snapshots WHERE scan_id = ? AND pair_address = ?",
         (first.scan_id, good.pair_address),
     )
     old_stored = TokenSnapshot.model_validate(json.loads(old_row["payload_json"]))
-    assert old_stored.fields["mint_authority"].verified is True
+    assert "mint_authority" not in old_stored.fields
+    assert "authority_evidence" not in old_stored.raw
 
     second_time = FIXED_NOW + timedelta(seconds=30)
     second = asyncio.run(scanner.run_scan(now=second_time))
@@ -884,16 +988,198 @@ def test_fallback_path_with_rpc_error_marks_authority_unverified_and_fails_close
         (second.scan_id, good.pair_address),
     )
     new_stored = TokenSnapshot.model_validate(json.loads(new_row["payload_json"]))
-    assert new_stored.fields["mint_authority"].verified is False
-    assert new_stored.fields["freeze_authority"].verified is False
+    assert "mint_authority" not in new_stored.fields
+    assert "freeze_authority" not in new_stored.fields
     assert new_stored.raw["authority_evidence"]["status"] == "RPC_ERROR"
     assert new_stored.raw["authority_evidence"]["error"] == "RPC_HTTP_429"
+    assert new_stored.raw["authority_evidence"]["endpoint"] == SAFE_RPC_ENDPOINT_LABEL
     assessment = db.fetchone(
-        "SELECT label, reasons_json FROM assessments WHERE scan_id = ? AND pair_address = ?",
+        "SELECT label, reasons_json, missing_critical_json FROM assessments WHERE scan_id = ? AND pair_address = ?",
         (second.scan_id, good.pair_address),
     )
     assert assessment["label"] == "HOLD_INSUFFICIENT_DATA"
     reasons = json.loads(assessment["reasons_json"])
     assert "PENDING_REFRESH_FAILED" in reasons
-    assert "MINT_AUTHORITY_UNVERIFIED" in reasons
+    assert "MINT_AUTHORITY_MISSING" in reasons
+    assert "mint_authority" in json.loads(assessment["missing_critical_json"])
     assert paper.get_open_position() is None
+
+
+def _normal_cap_pools():
+    from tests.test_geckoterminal import make_pool, new_pools_payload
+
+    tags = "ABCDEFGHJKLMNPQRSTUV"
+    pools = [
+        make_pool(f"CapPool{tags[index]}", liquidity=1000.0 + index)
+        for index in range(20)
+    ]
+    return pools, new_pools_payload(*pools)
+
+
+def _pool_token_map(pools):
+    return {
+        f"solana:{pool['data']['attributes']['address']}": pool["data"]["relationships"][
+            "base_token"
+        ]["data"]["id"].split("_", 1)[1]
+        for pool in pools
+    }
+
+
+def _gecko_provider_for_cap_test(pools, payload, calls):
+    from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
+    from tests.test_geckoterminal import gecko_config
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, json=payload)
+
+    return GeckoTerminalReadOnlyProvider(
+        gecko_config(ohlcv_pools_per_scan=0, max_retries=0, max_requests_per_minute=5),
+        transport=httpx.MockTransport(handler),
+    )
+
+
+def _mock_rpc_source(rpc_calls, *, account_data):
+    def rpc_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        rpc_calls.append(body["params"][0])
+        return httpx.Response(200, json=rpc_account_response(account_data, slot=11))
+
+    return SolanaRpcGetAccountInfoSource(
+        "https://rpc.example.invalid", transport=httpx.MockTransport(rpc_handler)
+    )
+
+
+def test_normal_scanner_caps_authority_lookups_to_selected_pools(config):
+    pools, payload = _normal_cap_pools()
+    pool_tokens = _pool_token_map(pools)
+    provider_calls: list[str] = []
+    provider = _gecko_provider_for_cap_test(pools, payload, provider_calls)
+    rpc_calls: list[str] = []
+    source = _mock_rpc_source(
+        rpc_calls,
+        account_data=mint_account_bytes(mint_authority=None, freeze_authority=None),
+    )
+    config.mint_authority_rpc = MintAuthorityRpcConfig(
+        enabled=True, url="https://rpc.example.invalid"
+    )
+    db, paper, scanner = _build_scanner(config, provider, source)
+    outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    coverage = outcome.coverage
+    assert coverage["returned"] == 20
+    assert coverage["evaluated"] == 12
+    assert coverage["deferred"] == 8
+    assert coverage["excluded"] == 0
+    assert coverage["authority_lookup_requests"] == 12
+    assert len(rpc_calls) == 12
+    assert len(set(rpc_calls)) == 12
+    evaluated_ids = set(coverage["evaluated_pool_ids"])
+    deferred_ids = set(coverage["deferred_pool_ids"])
+    assert len(evaluated_ids) == 12
+    assert len(deferred_ids) == 8
+    evaluated_tokens = {pool_tokens[pool_id] for pool_id in evaluated_ids}
+    deferred_tokens = {pool_tokens[pool_id] for pool_id in deferred_ids}
+    assert set(rpc_calls) == evaluated_tokens
+    assert set(rpc_calls).isdisjoint(deferred_tokens)
+    for pool in pools:
+        pair_address = pool["data"]["attributes"]["address"]
+        pool_id = f"solana:{pair_address}"
+        row = db.fetchone(
+            "SELECT payload_json FROM snapshots WHERE pair_address = ? ORDER BY id DESC LIMIT 1",
+            (pair_address,),
+        )
+        stored = TokenSnapshot.model_validate(json.loads(row["payload_json"]))
+        if pool_id in evaluated_ids:
+            assert stored.raw["authority_evidence"]["status"] == "VERIFIED"
+            assert stored.raw["authority_evidence"]["endpoint"] == SAFE_RPC_ENDPOINT_LABEL
+            assert stored.fields["mint_authority"].verified is True
+            assert stored.fields["mint_authority"].endpoint == SAFE_RPC_ENDPOINT_LABEL
+        else:
+            assert "authority_evidence" not in stored.raw
+            assert "mint_authority" not in stored.fields
+    assert db.fetchone("SELECT COUNT(*) AS c FROM assessments")["c"] == 12
+    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_evaluation_queue WHERE status = 'PENDING'")["c"] == 8
+    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_discovery")["c"] == 20
+    assert db.fetchone("SELECT COUNT(DISTINCT first_seen_at) AS c FROM pool_discovery")["c"] == 1
+    assert db.fetchone("SELECT first_seen_at FROM pool_discovery LIMIT 1")["first_seen_at"] == to_iso(FIXED_NOW)
+    assert paper.reconcile()["ok"] is True
+
+
+def test_normal_scanner_rotates_queue_without_extra_authority_lookups(config):
+    pools, payload = _normal_cap_pools()
+    pool_tokens = _pool_token_map(pools)
+    provider_calls: list[str] = []
+    provider = _gecko_provider_for_cap_test(pools, payload, provider_calls)
+    rpc_calls: list[str] = []
+    source = _mock_rpc_source(
+        rpc_calls,
+        account_data=mint_account_bytes(mint_authority=None, freeze_authority=None),
+    )
+    config.mint_authority_rpc = MintAuthorityRpcConfig(
+        enabled=True, url="https://rpc.example.invalid"
+    )
+    db, paper, scanner = _build_scanner(config, provider, source)
+    first = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    first_calls = list(rpc_calls)
+    assert len(first_calls) == 12
+    assert set(first_calls) == {
+        pool_tokens[pool_id] for pool_id in first.coverage["evaluated_pool_ids"]
+    }
+    first_deferred_ids = set(first.coverage["deferred_pool_ids"])
+    assert len(first_deferred_ids) == 8
+
+    second_time = FIXED_NOW + timedelta(seconds=61)
+    second = asyncio.run(scanner.run_scan(now=second_time))
+    second_calls = rpc_calls[12:]
+    assert len(second_calls) == 12
+    second_evaluated_ids = set(second.coverage["evaluated_pool_ids"])
+    second_deferred_ids = set(second.coverage["deferred_pool_ids"])
+    assert len(second_evaluated_ids) == 12
+    assert len(second_deferred_ids) == 8
+    assert first_deferred_ids <= second_evaluated_ids
+    second_evaluated_tokens = {pool_tokens[pool_id] for pool_id in second_evaluated_ids}
+    second_deferred_tokens = {pool_tokens[pool_id] for pool_id in second_deferred_ids}
+    assert set(second_calls) == second_evaluated_tokens
+    assert set(second_calls).isdisjoint(second_deferred_tokens)
+    assert all(len(path) > 0 for path in provider_calls)
+    assert sum(path.endswith("/new_pools") for path in provider_calls) == 2
+    assert db.fetchone("SELECT COUNT(*) AS c FROM snapshots")["c"] == 40
+    assert db.fetchone("SELECT COUNT(*) AS c FROM assessments")["c"] == 24
+    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_discovery")["c"] == 20
+    assert db.fetchone("SELECT COUNT(*) AS c FROM pool_evaluation_queue WHERE status = 'PENDING'")["c"] == 8
+    assert db.fetchone("SELECT COUNT(DISTINCT first_seen_at) AS c FROM pool_discovery")["c"] == 1
+    assert db.fetchone("SELECT first_seen_at FROM pool_discovery LIMIT 1")["first_seen_at"] == to_iso(FIXED_NOW)
+    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] <= provider.max_requests_per_minute <= 5
+    assert paper.reconcile()["ok"] is True
+
+
+@pytest.mark.parametrize(
+    ("enabled", "url"),
+    [
+        (False, "https://rpc.example.invalid"),
+        (False, ""),
+        (True, ""),
+    ],
+)
+def test_normal_scanner_disabled_rpc_makes_zero_authority_lookups(config, enabled, url):
+    pools, payload = _normal_cap_pools()
+    provider_calls: list[str] = []
+    provider = _gecko_provider_for_cap_test(pools, payload, provider_calls)
+    rpc_calls: list[str] = []
+    source = _mock_rpc_source(
+        rpc_calls,
+        account_data=mint_account_bytes(mint_authority=None, freeze_authority=None),
+    )
+    config.mint_authority_rpc = MintAuthorityRpcConfig()
+    config.mint_authority_rpc.enabled = enabled
+    config.mint_authority_rpc.url = url
+    db, paper, scanner = _build_scanner(config, provider, source, enable_rpc=False)
+    outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    assert rpc_calls == []
+    assert outcome.coverage["evaluated"] == 12
+    assert outcome.coverage["deferred"] == 8
+    assert outcome.coverage["authority_lookup_requests"] == 0
+    for row in db.fetchall("SELECT payload_json FROM snapshots"):
+        assert "authority_evidence" not in row["payload_json"]
+        assert "mint_authority" not in row["payload_json"]
+    assert paper.reconcile()["ok"] is True

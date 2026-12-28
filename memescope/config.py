@@ -298,7 +298,8 @@ class MintAuthorityRpcConfig(BaseModel):
     No endpoint is assumed: the URL must be supplied explicitly and RPC use
     requires ``enabled=true``. Only base-mint/freeze authority reads are made;
     no API key, auth header, or automatic retry is used. The raw URL stays in
-    memory only; rejected URLs never echo credentials in validation errors.
+    memory only; evidence and errors persist the fixed label ``configured_rpc``
+    and rejected URLs never echo credentials in validation errors.
     """
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)

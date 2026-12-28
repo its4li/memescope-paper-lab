@@ -744,8 +744,9 @@ def test_smoke_path_bearing_rpc_endpoint_never_persisted_or_logged(config, tmp_p
 
     from tests.test_solana_mint import mint_account_bytes, rpc_account_response
 
+    subdomain_secret = "SMOKEFAKEHOSTSECRET5565"
     secret = "SMOKEFAKESECRETPATH5566"
-    raw_url = f"https://rpc.example.invalid/v1/{secret}"
+    raw_url = f"https://{subdomain_secret}.rpc.example.invalid/v1/{secret}"
     config.mint_authority_rpc = MintAuthorityRpcConfig(enabled=True, url=raw_url)
     pool = make_pool("Secret")
     provider = one_shot_provider(
@@ -771,11 +772,16 @@ def test_smoke_path_bearing_rpc_endpoint_never_persisted_or_logged(config, tmp_p
             )
         )
     assert len(calls) == 1
+    assert calls[0].url.host == f"{subdomain_secret}.rpc.example.invalid"
     assert calls[0].url.path == f"/v1/{secret}"
     assert summary["authority_lookup_requests"] == 1
     assert summary["market_page_requests"] == 1
-    assert secret not in json.dumps(summary)
+    summary_text = json.dumps(summary)
+    assert secret not in summary_text
+    assert subdomain_secret not in summary_text
+    assert raw_url not in summary_text
     assert secret not in caplog.text
+    assert subdomain_secret not in caplog.text
     assert raw_url not in caplog.text
     db = Database(str(db_path))
     for row in db.fetchall("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"):
@@ -785,9 +791,13 @@ def test_smoke_path_bearing_rpc_endpoint_never_persisted_or_logged(config, tmp_p
                 if isinstance(value, (str, bytes)):
                     text = value.decode("utf-8", errors="ignore") if isinstance(value, bytes) else value
                     assert secret not in text, (table, text)
+                    assert subdomain_secret not in text, (table, text)
+                    assert raw_url not in text, (table, text)
     stored = db.fetchone("SELECT payload_json FROM snapshots ORDER BY id DESC LIMIT 1")
     assert secret not in stored["payload_json"]
+    assert subdomain_secret not in stored["payload_json"]
     payload = json.loads(stored["payload_json"])
-    assert payload["raw"]["authority_evidence"]["endpoint"] == "https://rpc.example.invalid"
-    assert payload["fields"]["mint_authority"]["endpoint"] == "https://rpc.example.invalid"
+    assert payload["raw"]["authority_evidence"]["endpoint"] == "configured_rpc"
+    assert payload["raw"]["authority_evidence"]["source"] == "configured_rpc"
+    assert payload["fields"]["mint_authority"]["endpoint"] == "configured_rpc"
     assert payload["raw"]["authority_evidence"]["status"] == "VERIFIED"

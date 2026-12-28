@@ -157,10 +157,10 @@ queue rotation, oversized-page overflow queueing, bounded queue-limit exclusions
 the documented pool-by-address endpoint, failed/stale refresh fail-closed paper rules, snapshot-version
 history and replay isolation, single-GET smoke behavior with pre-populated deferred queues, per-pool smoke
 reports, LP amount fail-closed rules, SPL mint account parsing and read-only RPC authority evidence,
-smoke RPC lookup capping (at most 12 selected evaluations, zero when disabled, none for deferred pools),
-credential-free RPC origin persistence, JSON-RPC envelope/account validation, and global request-budget
-coverage across new_pools + pending refreshes + multiple OHLCV endpoints and retries without making
-network calls.
+smoke and normal-scanner RPC lookup capping (at most 12 selected evaluations, zero when disabled, none for
+deferred/overflow pools), fixed-label RPC credential redaction across snapshots/rows/logs/exceptions,
+JSON-RPC envelope/account validation, and global request-budget coverage across new_pools + pending
+refreshes + multiple OHLCV endpoints and retries without making network calls.
 
 ## Architecture
 
@@ -333,18 +333,20 @@ Implemented adapter behavior (no API key, no sign-up, read-only GET only):
   `mint_authority_rpc` (environment overrides `MEMESCOPE_MINT_AUTHORITY_RPC_ENABLED`,
   `MEMESCOPE_MINT_AUTHORITY_RPC_URL`, `MEMESCOPE_MINT_AUTHORITY_RPC_TIMEOUT_SECONDS`); RPC is disabled by
   default with no default endpoint, and enabling requires an explicit HTTPS `url`. Userinfo, query strings
-  and fragments are rejected. The raw URL stays in memory only: only a credential-free origin
-  (`scheme://host[:port]`) and safe provider label are persisted in snapshots, evidence and errors, and
-  httpx request URL logging is suppressed for the call. Requests use one POST with no API key/auth header
-  and no retries. Before authority data is trusted, the response must have JSON-RPC `2.0`, the matching
-  request id, a valid non-negative context slot, the expected account shape, valid base64 data, a supported
-  SPL/Token-2022 owner program, `executable == false`, and `space` equal to the decoded data length; every
-  mismatch or RPC error becomes UNKNOWN/HOLD. The parser validates owner program, 82-byte SPL layout,
-  option tags/pubkey consistency and initialization; Token-2022 accounts with any unreviewed TLV extension
-  remain UNKNOWN/HOLD with explicit evidence instead of claiming extension safety. Fresh snapshots,
-  pending-pool refreshes and stale fallback snapshots receive authority fields with source/hash/slot
-  provenance; RPC errors, malformed accounts or unverified data leave authorities UNVERIFIED/MISSING and
-  fail closed.
+  and fragments are rejected. The raw URL stays in memory only for the outgoing request: snapshots, evidence,
+  database rows, error messages and logs store only the fixed safe provider label `configured_rpc`—never
+  hostname, subdomain, path, query, userinfo or raw URL (HTTP client request-URL logging is suppressed for
+  the call). Requests use one POST with no API key/auth header and no retries. Before authority data is
+  trusted, the response must have JSON-RPC `2.0`, the matching request id, a valid non-negative context
+  slot, the expected account shape, valid base64 data, a supported SPL/Token-2022 owner program,
+  `executable == false`, and `space` equal to the decoded data length; every mismatch or RPC error becomes
+  UNKNOWN/HOLD. The parser validates owner program, 82-byte SPL layout, option tags/pubkey consistency and
+  initialization; Token-2022 accounts with any unreviewed TLV extension remain UNKNOWN/HOLD with explicit
+  evidence instead of claiming extension safety. Only the selected at-most-12 evaluations (normal scanner
+  and smoke) may trigger authority lookups; deferred/overflow pools trigger none, and disabled RPC makes zero
+  authority calls. Fresh snapshots, pending-pool refreshes and stale fallback snapshots receive authority
+  fields with source/hash/slot provenance; RPC errors, malformed accounts or unverified data leave
+  authorities UNVERIFIED/MISSING and fail closed.
 - **Attribution:** optional live mode displays `Powered by CoinGecko` in the UI footer; README and raw
   provenance link `https://docs.coingecko.com/docs/keyless-public-api`.
 
@@ -569,9 +571,11 @@ closed-trades-only drawdown is kept alongside it under `closed_trades_only_max_d
   fixtures into live evidence.
 - Solana RPC authority enrichment is optional and disabled by default with no default endpoint under the
   guarded `mint_authority_rpc` namespace; it makes a single read-only `getAccountInfo` POST per selected
-  mint with no auth header/retry, keeps the raw URL in memory and persists only a credential-free origin.
-  Smoke mode caps optional lookups to the 12 selected evaluations. Token-2022 accounts with any unreviewed
-  TLV extension remain UNKNOWN/HOLD, and RPC/JSON-RPC validation errors never become tradeable evidence.
+  mint with no auth header/retry, keeps the raw URL in memory and persists/logs only the fixed safe provider
+  label `configured_rpc` (never hostname, subdomain, path, query, userinfo or raw URL). Normal scanner and
+  smoke mode cap optional lookups to the 12 selected evaluations and make zero lookups when disabled or for
+  deferred/overflow pools. Token-2022 accounts with any unreviewed TLV extension remain UNKNOWN/HOLD, and
+  RPC/JSON-RPC validation errors never become tradeable evidence.
 - The default per-scan evaluation cap is 12; a full 20-pool `new_pools` page defers the remainder to the
   bounded queue for later scans rather than truncating or dropping it.
 - The app has no authentication layer; non-loopback binding is refused, not exposed.

@@ -157,6 +157,8 @@ def test_mint_authority_rpc_url_rejects_unsafe_patterns_without_echoing_secret()
         f"https://user:{secret}@rpc.example.invalid",
         f"https://rpc.example.invalid/v1/path?token={secret}",
         f"https://rpc.example.invalid/v1/path#{secret}",
+        f"https://{secret}.bad..host/v1/path",
+        f"https://{secret}.example.invalid:not-a-port/v1/path",
     )
     for url in unsafe:
         with pytest.raises(ValidationError) as exc_info:

@@ -2,6 +2,7 @@
 
 from memescope.solana_mint import (
     DEFAULT_RPC_SOURCE_NAME,
+    SAFE_RPC_ENDPOINT_LABEL,
     SPL_MINT_ACCOUNT_SIZE,
     SPL_TOKEN_PROGRAM_ID,
     TOKEN_2022_PROGRAM_ID,
@@ -28,6 +29,7 @@ SolanaRpcSource = SolanaRpcGetAccountInfoSource
 
 __all__ = [
     "DEFAULT_RPC_SOURCE_NAME",
+    "SAFE_RPC_ENDPOINT_LABEL",
     "SPL_MINT_ACCOUNT_SIZE",
     "SPL_TOKEN_PROGRAM_ID",
     "TOKEN_2022_PROGRAM_ID",

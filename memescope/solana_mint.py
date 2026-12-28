@@ -19,11 +19,13 @@ SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 SUPPORTED_MINT_OWNERS = {SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID}
 SPL_MINT_ACCOUNT_SIZE = 82
-DEFAULT_RPC_SOURCE_NAME = "mint_authority_rpc_getAccountInfo"
+SAFE_RPC_ENDPOINT_LABEL = "configured_rpc"
+DEFAULT_RPC_SOURCE_NAME = SAFE_RPC_ENDPOINT_LABEL
 RPC_REQUEST_ID = 1
 _BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _RPC_USER_AGENT = "MemeScopePaperLab/0.2 (read-only; Solana getAccountInfo)"
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>()\[\],;]+", re.IGNORECASE)
+_REDACT_SENTINEL = "\uE000\uE001"
 _HTTPX_LOGGER = logging.getLogger("httpx")
 
 
@@ -32,7 +34,7 @@ class MintAccountParseError(ValueError):
 
 
 def safe_rpc_origin(value: str) -> str:
-    """Return scheme://host[:port] without userinfo, path, query or fragment."""
+    """Return scheme://host[:port] for in-memory use only (never persist/log)."""
 
     text = str(value or "").strip()
     if not text or "://" not in text:
@@ -52,41 +54,97 @@ def safe_rpc_origin(value: str) -> str:
     return f"{scheme}://{host}"
 
 
-def safe_endpoint_label(value: Any, *, default: str = "") -> str:
-    """Persistable endpoint label: origin only when the value is a URL."""
+def safe_endpoint_label(value: Any = None, *, default: str = SAFE_RPC_ENDPOINT_LABEL) -> str:
+    """Return the fixed credential-free endpoint label persisted for RPC evidence."""
 
-    text = str(value or "").strip()
-    if not text:
-        return default[:200]
-    origin = safe_rpc_origin(text)
-    if origin:
-        return origin[:200]
-    if "://" in text or any(char in text for char in "/?#@"):
-        return default[:200]
-    return text[:200]
+    return SAFE_RPC_ENDPOINT_LABEL
 
 
 def safe_source_label(value: Any, *, default: str = DEFAULT_RPC_SOURCE_NAME) -> str:
-    """Persistable provider label that cannot carry a credential-bearing path."""
+    """Persistable provider label that cannot carry a hostname or credential path."""
 
     text = str(value or "").strip()
     if not text:
-        return default[:80]
-    if "://" in text:
-        origin = safe_rpc_origin(text)
-        return (origin or default)[:80]
-    if any(char in text for char in "/?#@") or len(text) > 80:
-        return default[:80]
+        return (default or SAFE_RPC_ENDPOINT_LABEL)[:80]
+    if (
+        "://" in text
+        or any(char in text for char in "/?#@: ")
+        or "." in text
+        or len(text) > 80
+    ):
+        return (default or SAFE_RPC_ENDPOINT_LABEL)[:80]
     return text[:80]
 
 
+def _url_secret_tokens(raw_url: str | None) -> list[str]:
+    text = str(raw_url or "").strip()
+    if not text or "://" not in text:
+        return []
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return [text]
+    tokens: set[str] = {text}
+    for candidate in (
+        parsed.netloc,
+        parsed.hostname,
+        parsed.username,
+        parsed.password,
+        parsed.path,
+        parsed.query,
+        parsed.fragment,
+    ):
+        if candidate:
+            tokens.add(str(candidate))
+    hostname = parsed.hostname or ""
+    for part in hostname.split("."):
+        if len(part) >= 2:
+            tokens.add(part)
+    for part in (parsed.netloc or "").split("@"):
+        for piece in part.split(":"):
+            if len(piece) >= 2:
+                tokens.add(piece)
+    for segment in (parsed.path or "").split("/"):
+        if len(segment) >= 2:
+            tokens.add(segment)
+    for piece in (parsed.query or "").replace(";", "&").split("&"):
+        if piece:
+            tokens.add(piece)
+        if "=" in piece:
+            key, value = piece.split("=", 1)
+            if len(key) >= 2:
+                tokens.add(key)
+            if len(value) >= 2:
+                tokens.add(value)
+    if parsed.fragment:
+        tokens.add(str(parsed.fragment))
+    return sorted(
+        (token for token in tokens if token and token != SAFE_RPC_ENDPOINT_LABEL),
+        key=len,
+        reverse=True,
+    )
+
+
+def redact_url_secrets(
+    value: Any,
+    *,
+    raw_url: str | None = None,
+    label: str = SAFE_RPC_ENDPOINT_LABEL,
+) -> str:
+    """Remove raw URL/host/path/query/userinfo secrets from persisted error text."""
+
+    text = str(value or "")
+    for token in _url_secret_tokens(raw_url):
+        if token in text:
+            text = text.replace(token, _REDACT_SENTINEL)
+    text = _URL_IN_TEXT_RE.sub(_REDACT_SENTINEL, text)
+    return text.replace(_REDACT_SENTINEL, label)
+
+
 def redact_endpoint_urls(value: Any, *, origin: str = "") -> str:
-    """Remove URL path/query/userinfo from persisted or reported error text."""
+    """Backwards-compatible wrapper that always redacts to the fixed label."""
 
-    def _replace(match: re.Match[str]) -> str:
-        return safe_rpc_origin(match.group(0)) or origin or "[rpc_url]"
-
-    return _URL_IN_TEXT_RE.sub(_replace, str(value or ""))
+    return redact_url_secrets(value)
 
 
 def base58_encode(data: bytes) -> str:
@@ -228,28 +286,16 @@ class SolanaRpcGetAccountInfoSource:
             raise ValueError("mint authority RPC URL must be explicitly configured")
         self.url = _validate_https_base_url(url)
         self.origin = safe_rpc_origin(self.url)
-        self.endpoint = self.origin
+        self.endpoint = SAFE_RPC_ENDPOINT_LABEL
         self.timeout_seconds = float(timeout_seconds)
         self._transport = transport
 
     def __repr__(self) -> str:
-        return f"SolanaRpcGetAccountInfoSource(origin={self.origin!r})"
+        return f"SolanaRpcGetAccountInfoSource(endpoint={SAFE_RPC_ENDPOINT_LABEL!r})"
 
     def _sanitize_rpc_message(self, message: Any) -> str:
-        text = " ".join(str(message or "").split())
-        if self.url:
-            text = text.replace(self.url, self.origin or "[rpc_url]")
-        try:
-            path = urlsplit(self.url).path if self.url else ""
-        except ValueError:
-            path = ""
-        if path and path != "/" and path in text:
-            text = text.replace(path, "")
-        for segment in path.split("/"):
-            if len(segment) >= 4:
-                text = text.replace(segment, "[redacted]")
-        text = redact_endpoint_urls(text, origin=self.origin)
-        return text[:120]
+        text = redact_url_secrets(message, raw_url=self.url)
+        return " ".join(text.split())[:120]
 
     async def get_account_info(self, mint_address: str, now: datetime | None = None) -> MintAccountFetch:
         observed_at = ensure_utc(now or utcnow())
@@ -257,7 +303,7 @@ class SolanaRpcGetAccountInfoSource:
         base = {
             "mint_address": address,
             "source": self.name,
-            "endpoint": self.origin,
+            "endpoint": self.endpoint,
             "observed_at": observed_at,
             "synthetic": bool(self.synthetic),
         }
@@ -429,7 +475,9 @@ def apply_mint_account_evidence(
         _fetch_value(fetch, "source", DEFAULT_RPC_SOURCE_NAME),
         default=DEFAULT_RPC_SOURCE_NAME,
     )
-    endpoint = safe_endpoint_label(_fetch_value(fetch, "endpoint", ""), default="")
+    raw_endpoint_value = _fetch_value(fetch, "endpoint", "")
+    raw_endpoint = str(raw_endpoint_value) if isinstance(raw_endpoint_value, str) else ""
+    endpoint = SAFE_RPC_ENDPOINT_LABEL
     fetch_observed = _fetch_value(fetch, "observed_at", observed_now)
     try:
         fetch_observed_iso = to_iso(ensure_utc(fetch_observed)) if fetch_observed else to_iso(observed_now)
@@ -440,7 +488,10 @@ def apply_mint_account_evidence(
         slot = None
     error = _fetch_value(fetch, "error", None)
     if isinstance(error, str) and error.strip():
-        error = redact_endpoint_urls(" ".join(error.split()), origin=endpoint)[:240]
+        error = redact_url_secrets(
+            " ".join(error.split()),
+            raw_url=raw_endpoint if "://" in raw_endpoint else None,
+        )[:240]
     else:
         error = None
     owner_program = _fetch_value(fetch, "owner_program", None)
@@ -573,12 +624,7 @@ async def fetch_mint_account_info(
         getattr(source, "name", DEFAULT_RPC_SOURCE_NAME),
         default=DEFAULT_RPC_SOURCE_NAME,
     )
-    fallback_endpoint = safe_endpoint_label(
-        getattr(source, "origin", None)
-        or getattr(source, "endpoint", None)
-        or getattr(source, "url", ""),
-        default="",
-    )
+    fallback_endpoint = SAFE_RPC_ENDPOINT_LABEL
     method = getattr(source, "get_account_info", None)
     if method is None:
         method = getattr(source, "getAccountInfo", None)
@@ -609,10 +655,14 @@ async def fetch_mint_account_info(
             error=f"RPC_SOURCE_ERROR:{type(exc).__name__}",
         )
     if isinstance(result, MintAccountFetch):
+        raw_result_endpoint = str(result.endpoint or "")
         safe_fetch_source = safe_source_label(result.source, default=fallback_source)
-        safe_fetch_endpoint = safe_endpoint_label(result.endpoint, default=fallback_endpoint)
+        safe_fetch_endpoint = SAFE_RPC_ENDPOINT_LABEL
         safe_fetch_error = (
-            redact_endpoint_urls(result.error, origin=safe_fetch_endpoint)[:240]
+            redact_url_secrets(
+                result.error,
+                raw_url=raw_result_endpoint if "://" in raw_result_endpoint else None,
+            )[:240]
             if isinstance(result.error, str) and result.error.strip()
             else result.error
         )
@@ -655,28 +705,39 @@ async def fetch_mint_account_info(
                     except Exception:
                         error_value = "RPC_INVALID_BASE64"
                         data_value = None
+            raw_result_endpoint_value = _fetch_value(
+                result,
+                "endpoint",
+                _fetch_value(result, "origin", None)
+                or getattr(source, "origin", None)
+                or getattr(source, "endpoint", None)
+                or getattr(source, "url", ""),
+            )
+            raw_result_endpoint = (
+                str(raw_result_endpoint_value)
+                if isinstance(raw_result_endpoint_value, str)
+                else ""
+            )
+            result_endpoint_label = SAFE_RPC_ENDPOINT_LABEL
+            result_source_label = safe_source_label(
+                _fetch_value(result, "source", fallback_source),
+                default=fallback_source,
+            )
+            result_error = error_value if isinstance(error_value, str) else None
+            if isinstance(result_error, str) and result_error.strip():
+                result_error = redact_url_secrets(
+                    result_error,
+                    raw_url=raw_result_endpoint if "://" in raw_result_endpoint else None,
+                )[:240]
             return MintAccountFetch(
                 mint_address=str(_fetch_value(result, "mint_address", mint_address)),
-                source=safe_source_label(
-                    _fetch_value(result, "source", fallback_source),
-                    default=fallback_source,
-                ),
-                endpoint=safe_endpoint_label(
-                    _fetch_value(
-                        result,
-                        "endpoint",
-                        _fetch_value(result, "origin", None)
-                        or getattr(source, "origin", None)
-                        or getattr(source, "endpoint", None)
-                        or getattr(source, "url", ""),
-                    ),
-                    default=fallback_endpoint,
-                ),
+                source=result_source_label,
+                endpoint=result_endpoint_label,
                 observed_at=ensure_utc(observed_value),
                 owner_program=owner_value if isinstance(owner_value, str) else None,
                 data=data_value if isinstance(data_value, (bytes, bytearray)) else None,
                 slot=_fetch_value(result, "slot", None),
-                error=error_value if isinstance(error_value, str) else None,
+                error=result_error,
                 http_status=_fetch_value(result, "http_status", None),
                 synthetic=bool(_fetch_value(result, "synthetic", False)),
             )
