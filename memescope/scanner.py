@@ -94,12 +94,16 @@ class Scanner:
         self.paper = paper
         self.smoke_mode = bool(smoke_mode)
         chosen_source = mint_account_source if mint_account_source is not None else mint_source
-        if chosen_source is not None:
+        rpc_config = config.mint_authority_rpc
+        rpc_explicitly_configured = bool(rpc_config.enabled and rpc_config.url)
+        if self.smoke_mode and not rpc_explicitly_configured:
+            self.mint_account_source = None
+        elif chosen_source is not None:
             self.mint_account_source = chosen_source
-        elif config.solana_rpc.enabled:
+        elif rpc_explicitly_configured:
             self.mint_account_source = SolanaRpcGetAccountInfoSource(
-                config.solana_rpc.url,
-                timeout_seconds=config.solana_rpc.timeout_seconds,
+                rpc_config.url,
+                timeout_seconds=rpc_config.timeout_seconds,
             )
         else:
             self.mint_account_source = None
@@ -222,6 +226,18 @@ class Scanner:
             if text:
                 safe.append(text)
         return safe
+
+    def _market_page_request_count(self, batch: ProviderBatch | None) -> int:
+        if self.provider.synthetic:
+            return 0
+        if batch is not None:
+            used = getattr(batch, "requests_used", None)
+            if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
+                return used
+        used = getattr(self.provider, "_requests_used", None)
+        if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
+            return used
+        return 0
 
     def _mark_orphans(self, now: datetime) -> None:
         cutoff = now - timedelta(minutes=15)
@@ -494,6 +510,11 @@ class Scanner:
             "refresh_deferred": 0,
             "smoke_no_refresh_pool_ids": [],
             "smoke_no_refresh": 0,
+            "market_page_requests": 0,
+            "authority_lookup_requests": 0,
+            "authority_rpc_lookups": 0,
+            "authority_lookup_pool_ids": [],
+            "authority_lookup_pool_count": 0,
             "partial_reasons": [],
             "warnings": [],
             "complete": False,
@@ -686,11 +707,15 @@ class Scanner:
         snapshot: TokenSnapshot,
         now: datetime,
         cache: dict[str, Any],
+        stats: dict[str, Any] | None = None,
     ) -> TokenSnapshot:
         if self.mint_account_source is None:
             return snapshot
         address = snapshot.token_address
         if address not in cache:
+            if stats is not None:
+                stats["requests"] = int(stats.get("requests", 0)) + 1
+                stats.setdefault("pool_ids", []).append(snapshot.pair_key)
             cache[address] = await fetch_mint_account_info(
                 self.mint_account_source, address, now
             )
@@ -736,6 +761,7 @@ class Scanner:
         ohlcv_stored = 0
         coverage = self._empty_coverage()
         authority_cache: dict[str, Any] = {}
+        authority_stats: dict[str, Any] = {"requests": 0, "pool_ids": []}
 
         try:
             self._mark_orphans(now)
@@ -765,6 +791,7 @@ class Scanner:
                 logger.warning("Unexpected provider failure type=%s", type(exc).__name__)
                 errors.append(f"PROVIDER_ERROR_{type(exc).__name__}")
                 batch = None
+            coverage["market_page_requests"] = self._market_page_request_count(batch)
 
             if batch is not None:
                 raw_batch_errors = list(batch.errors)
@@ -891,10 +918,15 @@ class Scanner:
                 current_versions: dict[str, tuple[int, TokenSnapshot]] = {}
                 current_failures: dict[str, str] = {}
                 for snapshot_index in range(len(current_snapshots)):
-                    snapshot = await self._enrich_snapshot_authorities(
-                        current_snapshots[snapshot_index], now, authority_cache
-                    )
-                    current_snapshots[snapshot_index] = snapshot
+                    snapshot = current_snapshots[snapshot_index]
+                    if not self.smoke_mode:
+                        snapshot = await self._enrich_snapshot_authorities(
+                            snapshot,
+                            now,
+                            authority_cache,
+                            authority_stats,
+                        )
+                        current_snapshots[snapshot_index] = snapshot
                     try:
                         with self.db.transaction(immediate=True) as conn:
                             self._record_pool_discovery(conn, snapshot, scan_id, now)
@@ -937,7 +969,11 @@ class Scanner:
                 refresh_slots = self._available_request_slots(now) if refresh_supported else 0
                 selected_rows, refresh_requested_keys, refresh_deferred_keys = self._select_queue_rows(
                     self._pending_queue_rows(),
-                    max_items=int(self.config.app.max_tokens_per_scan),
+                    max_items=(
+                        min(int(self.config.app.max_tokens_per_scan), 12)
+                        if self.smoke_mode
+                        else int(self.config.app.max_tokens_per_scan)
+                    ),
                     open_pool_key=open_pool_key,
                     fresh_keys=set(current_versions.keys()),
                     refresh_supported=refresh_supported,
@@ -1040,7 +1076,7 @@ class Scanner:
                                 refresh_failures[key] = "REFRESH_TOKEN_MISMATCH"
                                 continue
                             refreshed = await self._enrich_snapshot_authorities(
-                                refreshed, now, authority_cache
+                                refreshed, now, authority_cache, authority_stats
                             )
                             try:
                                 with self.db.transaction(immediate=True) as conn:
@@ -1129,9 +1165,10 @@ class Scanner:
                         decision_mode = (
                             "REFRESH_FAILED_FALLBACK" if failure_reason else "STORED_FALLBACK"
                         )
-                        snapshot = await self._enrich_snapshot_authorities(
-                            snapshot, now, authority_cache
-                        )
+                        if not self.smoke_mode:
+                            snapshot = await self._enrich_snapshot_authorities(
+                                snapshot, now, authority_cache, authority_stats
+                            )
                         try:
                             with self.db.transaction(immediate=True) as conn:
                                 snapshot_id = self._insert_snapshot_version(conn, scan_id, snapshot)
@@ -1143,6 +1180,33 @@ class Scanner:
                             continue
                     if snapshot is None or snapshot_id is None:
                         continue
+                    if self.smoke_mode:
+                        snapshot = await self._enrich_snapshot_authorities(
+                            snapshot, now, authority_cache, authority_stats
+                        )
+                        try:
+                            with self.db.transaction(immediate=True) as conn:
+                                conn.execute(
+                                    "UPDATE snapshots SET payload_json = ?, fetched_at = ? WHERE id = ?",
+                                    (
+                                        json_dumps(snapshot.serializable()),
+                                        to_iso(snapshot.fetched_at),
+                                        snapshot_id,
+                                    ),
+                                )
+                                conn.execute(
+                                    """
+                                    UPDATE pool_evaluation_queue
+                                    SET snapshot_json = ?
+                                    WHERE id = ? AND status = 'PENDING'
+                                    """,
+                                    (
+                                        json_dumps(snapshot.serializable()),
+                                        int(row["id"]),
+                                    ),
+                                )
+                        except Exception:
+                            errors.append("AUTHORITY_EVIDENCE_PERSIST_FAILED")
                     decision = self.risk.assess(snapshot, now, snapshot_id=snapshot_id)
                     if failure_reason:
                         decision = self._refresh_failure_decision(decision, failure_reason)
@@ -1416,6 +1480,12 @@ class Scanner:
             errors.append(f"SCAN_ERROR_{type(exc).__name__}")
             status = "FAILED"
         finally:
+            authority_requests = int(authority_stats.get("requests", 0))
+            coverage["authority_lookup_requests"] = authority_requests
+            coverage["authority_rpc_lookups"] = authority_requests
+            authority_pool_ids = list(dict.fromkeys(authority_stats.get("pool_ids", [])))
+            coverage["authority_lookup_pool_ids"] = authority_pool_ids
+            coverage["authority_lookup_pool_count"] = len(authority_pool_ids)
             meta["coverage"] = coverage
             try:
                 if scan_id is not None:

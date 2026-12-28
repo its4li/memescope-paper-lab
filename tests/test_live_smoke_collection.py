@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from memescope.collect import BoundedCollector
-from memescope.config import GeckoTerminalConfig
+from memescope.config import GeckoTerminalConfig, MintAuthorityRpcConfig
 from memescope.db import Database
 from memescope.models import to_iso
 from memescope.paper import PaperEngine
@@ -22,6 +22,11 @@ from memescope.smoke import (
     build_one_shot_config,
     redact_error,
     run_smoke,
+)
+from memescope.solana_mint import (
+    SPL_TOKEN_PROGRAM_ID,
+    MintAccountFetch,
+    SolanaRpcGetAccountInfoSource,
 )
 from tests.helpers import FIXED_NOW
 from tests.test_geckoterminal import make_pool, new_pools_payload
@@ -611,3 +616,175 @@ def test_smoke_default_provider_is_one_get_even_with_retry_and_ohlcv_config(conf
     assert summary["raw_responses"][0]["status_code"] == 429
     assert summary["request_budget"]["planned_requests_per_scan"] == 1
     assert summary["evaluations_count"] == 0
+
+
+class _CountingMintSource:
+    name = "mint_authority_rpc_getAccountInfo"
+    synthetic = False
+
+    def __init__(self, data: bytes):
+        self.data = data
+        self.endpoint = "https://rpc.example.invalid"
+        self.calls: list[tuple[str, object]] = []
+
+    async def get_account_info(self, mint_address, now):
+        self.calls.append((mint_address, now))
+        return MintAccountFetch(
+            mint_address=mint_address,
+            source=self.name,
+            endpoint=self.endpoint,
+            observed_at=now,
+            owner_program=SPL_TOKEN_PROGRAM_ID,
+            data=self.data,
+            slot=77,
+        )
+
+
+def test_smoke_20_pools_with_rpc_enabled_looks_up_only_12_selected_pools(config, tmp_path):
+    import json
+
+    from tests.test_solana_mint import mint_account_bytes
+
+    config.mint_authority_rpc = MintAuthorityRpcConfig(
+        enabled=True, url="https://rpc.example.invalid"
+    )
+    pools = [make_pool(f"P{index}", liquidity=1000.0 + index) for index in range(20)]
+    provider = one_shot_provider(
+        lambda request: httpx.Response(200, json=new_pools_payload(*pools))
+    )
+    source = _CountingMintSource(
+        mint_account_bytes(mint_authority=None, freeze_authority=None)
+    )
+    db_path = tmp_path / "rpc-capped-smoke.db"
+    summary = asyncio.run(
+        run_smoke(
+            config,
+            db_path=str(db_path),
+            now=FIXED_NOW,
+            provider=provider,
+            mint_account_source=source,
+        )
+    )
+    assert summary["status"] == "COMPLETED_PARTIAL"
+    assert summary["evaluations_count"] == 12
+    assert summary["queued_deferred_count"] == 8
+    assert summary["market_page_requests"] == 1
+    assert summary["authority_lookup_requests"] == 12
+    assert summary["request_budget"]["market_page_requests"] == 1
+    assert summary["request_budget"]["authority_lookup_requests"] == 12
+    assert summary["request_budget"]["authority_rpc_enabled"] is True
+    assert len(source.calls) == 12
+    evaluated_records = [item for item in summary["pools"] if item["status"] == "EVALUATED"]
+    deferred_records = [item for item in summary["pools"] if item["status"] == "QUEUED_DEFERRED"]
+    assert len(evaluated_records) == 12
+    assert len(deferred_records) == 8
+    evaluated_tokens = {item["token_address"] for item in evaluated_records}
+    deferred_tokens = {item["token_address"] for item in deferred_records}
+    called_tokens = {address for address, _ in source.calls}
+    assert called_tokens == evaluated_tokens
+    assert called_tokens.isdisjoint(deferred_tokens)
+
+    db = Database(str(db_path))
+    for record in summary["pools"]:
+        row = db.fetchone(
+            "SELECT payload_json FROM snapshots WHERE pair_address = ? ORDER BY id DESC LIMIT 1",
+            (record["pool_address"],),
+        )
+        payload = json.loads(row["payload_json"])
+        if record["status"] == "EVALUATED":
+            assert payload["raw"]["authority_evidence"]["status"] == "VERIFIED"
+            assert payload["fields"]["mint_authority"]["verified"] is True
+            assert payload["raw"]["authority_evidence"]["slot"] == 77
+        else:
+            assert "authority_evidence" not in payload["raw"]
+            assert "mint_authority" not in payload["fields"]
+
+
+def test_smoke_rpc_disabled_or_not_explicitly_enabled_performs_zero_lookups(config, tmp_path):
+    from tests.test_solana_mint import mint_account_bytes
+
+    config.mint_authority_rpc = MintAuthorityRpcConfig(
+        enabled=False, url="https://rpc.example.invalid"
+    )
+    pools = [make_pool(f"D{index}", liquidity=1000.0 + index) for index in range(4)]
+    provider = one_shot_provider(
+        lambda request: httpx.Response(200, json=new_pools_payload(*pools))
+    )
+    source = _CountingMintSource(
+        mint_account_bytes(mint_authority=None, freeze_authority=None)
+    )
+    db_path = tmp_path / "rpc-disabled-smoke.db"
+    summary = asyncio.run(
+        run_smoke(
+            config,
+            db_path=str(db_path),
+            now=FIXED_NOW,
+            provider=provider,
+            mint_account_source=source,
+        )
+    )
+    assert len(source.calls) == 0
+    assert summary["authority_lookup_requests"] == 0
+    assert summary["request_budget"]["authority_lookup_requests"] == 0
+    assert summary["request_budget"]["authority_rpc_enabled"] is False
+    assert summary["market_page_requests"] == 1
+    assert summary["authority_rpc_lookups"] == 0
+    db = Database(str(db_path))
+    for row in db.fetchall("SELECT payload_json FROM snapshots"):
+        assert "authority_evidence" not in row["payload_json"]
+        assert "mint_authority" not in row["payload_json"]
+
+
+def test_smoke_path_bearing_rpc_endpoint_never_persisted_or_logged(config, tmp_path, caplog):
+    import json
+    import logging
+
+    from tests.test_solana_mint import mint_account_bytes, rpc_account_response
+
+    secret = "SMOKEFAKESECRETPATH5566"
+    raw_url = f"https://rpc.example.invalid/v1/{secret}"
+    config.mint_authority_rpc = MintAuthorityRpcConfig(enabled=True, url=raw_url)
+    pool = make_pool("Secret")
+    provider = one_shot_provider(
+        lambda request: httpx.Response(200, json=new_pools_payload(pool))
+    )
+    account_data = mint_account_bytes(mint_authority=None, freeze_authority=None)
+    calls: list[httpx.Request] = []
+
+    def rpc_handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json=rpc_account_response(account_data, slot=88))
+
+    source = SolanaRpcGetAccountInfoSource(raw_url, transport=httpx.MockTransport(rpc_handler))
+    db_path = tmp_path / "rpc-secret-smoke.db"
+    with caplog.at_level(logging.DEBUG):
+        summary = asyncio.run(
+            run_smoke(
+                config,
+                db_path=str(db_path),
+                now=FIXED_NOW,
+                provider=provider,
+                mint_account_source=source,
+            )
+        )
+    assert len(calls) == 1
+    assert calls[0].url.path == f"/v1/{secret}"
+    assert summary["authority_lookup_requests"] == 1
+    assert summary["market_page_requests"] == 1
+    assert secret not in json.dumps(summary)
+    assert secret not in caplog.text
+    assert raw_url not in caplog.text
+    db = Database(str(db_path))
+    for row in db.fetchall("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"):
+        table = str(row["name"]).replace('"', '""')
+        for record in db.fetchall(f'SELECT * FROM "{table}"'):
+            for value in tuple(record):
+                if isinstance(value, (str, bytes)):
+                    text = value.decode("utf-8", errors="ignore") if isinstance(value, bytes) else value
+                    assert secret not in text, (table, text)
+    stored = db.fetchone("SELECT payload_json FROM snapshots ORDER BY id DESC LIMIT 1")
+    assert secret not in stored["payload_json"]
+    payload = json.loads(stored["payload_json"])
+    assert payload["raw"]["authority_evidence"]["endpoint"] == "https://rpc.example.invalid"
+    assert payload["fields"]["mint_authority"]["endpoint"] == "https://rpc.example.invalid"
+    assert payload["raw"]["authority_evidence"]["status"] == "VERIFIED"

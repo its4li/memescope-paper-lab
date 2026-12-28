@@ -48,6 +48,7 @@ FORBIDDEN_SUBSTRINGS = (
     "mnemonic",
     "secret_key",
     "solana.rpc",
+    "solana_rpc",
     "jupiter",
     "raydium_sdk",
     "pump.fun",
@@ -92,16 +93,75 @@ def test_no_order_or_transaction_submission_calls_exist():
     assert offences == [], offences
 
 
-def test_source_contains_no_credentials_or_trading_endpoints():
+def forbidden_substring_offences(paths) -> list[str]:
     offences = []
-    for path in SOURCE_FILES:
+    for path in paths:
         if path.name == "test_security.py":
             continue
         text = path.read_text(encoding="utf-8").lower()
         for needle in FORBIDDEN_SUBSTRINGS:
             if needle in text:
                 offences.append(f"{path.name}: {needle}")
+    return offences
+
+
+def test_source_contains_no_credentials_or_trading_endpoints():
+    offences = forbidden_substring_offences(SOURCE_FILES)
     assert offences == [], offences
+
+
+def test_rpc_security_guard_remains_active(tmp_path):
+    assert "solana_rpc" in FORBIDDEN_SUBSTRINGS
+    assert "solana.rpc" in FORBIDDEN_SUBSTRINGS
+    sample = tmp_path / "bad_rpc_namespace.py"
+    sample.write_text('RPC_NAMESPACE = "solana_rpc"\n', encoding="utf-8")
+    offences = forbidden_substring_offences([sample])
+    assert any("solana_rpc" in item for item in offences), offences
+    assert forbidden_substring_offences(SOURCE_FILES) == []
+
+
+def test_mint_authority_rpc_uses_guarded_namespace_and_safe_fields(config):
+    from memescope.config import Config, MintAuthorityRpcConfig
+
+    assert "mint_authority_rpc" in Config.model_fields
+    assert "solana_rpc" not in Config.model_fields
+    assert set(MintAuthorityRpcConfig.model_fields) == {"enabled", "url", "timeout_seconds"}
+    forbidden = (
+        "key",
+        "secret",
+        "token",
+        "password",
+        "credential",
+        "auth",
+        "header",
+        "wallet",
+        "bearer",
+    )
+    assert not any(
+        word in field.lower()
+        for field in MintAuthorityRpcConfig.model_fields
+        for word in forbidden
+    ), list(MintAuthorityRpcConfig.model_fields)
+    assert config.mint_authority_rpc.enabled is False
+    assert config.mint_authority_rpc.url == ""
+
+
+def test_mint_authority_rpc_url_rejects_unsafe_patterns_without_echoing_secret():
+    import pytest
+    from pydantic import ValidationError
+
+    from memescope.config import MintAuthorityRpcConfig
+
+    secret = "SUPERSECRETRPCVALUE123"
+    unsafe = (
+        f"https://user:{secret}@rpc.example.invalid",
+        f"https://rpc.example.invalid/v1/path?token={secret}",
+        f"https://rpc.example.invalid/v1/path#{secret}",
+    )
+    for url in unsafe:
+        with pytest.raises(ValidationError) as exc_info:
+            MintAuthorityRpcConfig(enabled=True, url=url)
+        assert secret not in str(exc_info.value)
 
 
 def test_no_put_or_delete_routes_are_registered(config):

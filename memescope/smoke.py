@@ -17,6 +17,7 @@ from memescope.providers.demo import DemoProvider
 from memescope.providers.geckoterminal import GeckoTerminalReadOnlyProvider
 from memescope.risk import RiskEngine
 from memescope.scanner import Scanner
+from memescope.solana_mint import SolanaRpcGetAccountInfoSource
 
 REQUIRED_SMOKE_FIELDS = (
     "price_usd",
@@ -620,6 +621,20 @@ def build_smoke_summary(
     total_positions_count = (
         int(total_positions_row["c"]) if total_positions_row is not None else paper_positions_count
     )
+
+    def _nonnegative_int(value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return 0
+        return value
+
+    market_page_requests = _nonnegative_int(coverage.get("market_page_requests"))
+    authority_lookup_requests = _nonnegative_int(coverage.get("authority_lookup_requests"))
+    if authority_lookup_requests == 0:
+        authority_lookup_requests = _nonnegative_int(coverage.get("authority_rpc_lookups"))
+    authority_lookup_pool_count = _nonnegative_int(coverage.get("authority_lookup_pool_count"))
+    authority_rpc_enabled = bool(
+        config.mint_authority_rpc.enabled and config.mint_authority_rpc.url
+    )
     counts = {
         "evaluations": len(assessment_rows),
         "evaluated_pools": evaluated_pool_count,
@@ -633,6 +648,9 @@ def build_smoke_summary(
         "paper_orders": paper_orders_count,
         "paper_positions": paper_positions_count,
         "paper_open_positions": open_position_count,
+        "market_page_requests": market_page_requests,
+        "authority_lookup_requests": authority_lookup_requests,
+        "authority_rpc_lookups": authority_lookup_requests,
     }
     return {
         "status": outcome.status,
@@ -675,6 +693,11 @@ def build_smoke_summary(
         },
         "raw_response_count": len(raw_rows),
         "raw_responses": raw_statuses,
+        "market_page_requests": market_page_requests,
+        "authority_lookup_requests": authority_lookup_requests,
+        "authority_rpc_lookups": authority_lookup_requests,
+        "authority_lookup_pool_count": authority_lookup_pool_count,
+        "authority_rpc_enabled": authority_rpc_enabled,
         "errors": outcome_errors,
         "provider_errors": provider_errors,
         "risk_assessment_counts": assessment_counts,
@@ -713,6 +736,11 @@ def build_smoke_summary(
             "max_retries_in_smoke_mode": 0,
             "ohlcv_pools_per_scan_in_smoke_mode": 0,
             "pending_pool_refresh_in_smoke_mode": False,
+            "market_page_requests": market_page_requests,
+            "authority_lookup_requests": authority_lookup_requests,
+            "authority_rpc_lookups": authority_lookup_requests,
+            "authority_lookup_pool_count": authority_lookup_pool_count,
+            "authority_rpc_enabled": authority_rpc_enabled,
             "page": 1,
         },
         "coverage_note": SMOKE_COVERAGE_SYNTHETIC if outcome.synthetic else SMOKE_COVERAGE_LIVE,
@@ -727,6 +755,7 @@ async def run_smoke(
     now: datetime | None = None,
     provider: MarketDataProvider | None = None,
     transport: Any | None = None,
+    mint_account_source: Any | None = None,
 ) -> dict[str, Any]:
     """Run exactly one bounded read-only scan and return a compact audited summary."""
 
@@ -748,6 +777,21 @@ async def run_smoke(
         effective_config.geckoterminal = one_shot_gecko
     else:
         effective_config = config.model_copy(deep=True)
+    rpc_transport = transport
+    if rpc_transport is None:
+        rpc_transport = getattr(provider, "_transport", None)
+    scanner_mint_source = mint_account_source
+    if (
+        scanner_mint_source is None
+        and rpc_transport is not None
+        and effective_config.mint_authority_rpc.enabled
+        and effective_config.mint_authority_rpc.url
+    ):
+        scanner_mint_source = SolanaRpcGetAccountInfoSource(
+            effective_config.mint_authority_rpc.url,
+            timeout_seconds=effective_config.mint_authority_rpc.timeout_seconds,
+            transport=rpc_transport,
+        )
     path = db_path or str(resolve_database_path(DEFAULT_SMOKE_DB))
     db = Database(path)
     scan_time = ensure_utc(now or utcnow())
@@ -760,6 +804,7 @@ async def run_smoke(
         provider=provider,
         risk=risk,
         paper=paper,
+        mint_account_source=scanner_mint_source,
         smoke_mode=True,
     )
     outcome = await scanner.run_scan(trigger="smoke", now=scan_time)

@@ -91,12 +91,15 @@ This performs exactly **one** public GET to
 with no API key and no auth headers, no pagination loop, no retry loop, no OHLCV call and no pending-pool
 refresh in smoke mode — including when an injected GeckoTerminal provider has retries or OHLCV enabled in
 its normal configuration. It validates the persisted observation through the existing scanner path and
-prints a compact JSON summary using the real database schema: provider/chain/timestamps, reported/returned
-counts, per-pool status (evaluated, queued/deferred, or excluded), score and threshold, risk label/reason
-codes, missing critical fields, queue/defer or exclusion reason, associated provider errors, raw-response
-status/hash summary, evaluation/queued/excluded counts, paper order and paper position counts,
-reconciliation state, request budget, and the coverage limitation (`latest pools returned by provider`,
-first page only, up to 20 pools, recent 48h window; not complete Solana coverage).
+enforces the 12-pool evaluation cap before any optional mint-authority RPC lookup, so at most 12
+`getAccountInfo` lookups occur when that RPC is explicitly enabled with a URL, and zero when it is not
+(deferred/overflow pools never trigger RPC). It prints a compact JSON summary using the real database
+schema: provider/chain/timestamps, reported/returned counts, per-pool status (evaluated, queued/deferred,
+or excluded), score and threshold, risk label/reason codes, missing critical fields, queue/defer or
+exclusion reason, associated provider errors, raw-response status/hash summary, evaluation/queued/excluded
+counts, separate `market_page_requests` and `authority_lookup_requests` counts, paper order and paper
+position counts, reconciliation state, request budget, and the coverage limitation (`latest pools returned
+by provider`, first page only, up to 20 pools, recent 48h window; not complete Solana coverage).
 
 - Default audit DB: `data/memescope-smoke.db` (separate from forward paper data; pass `--db PATH` to use
   another database, including `data/memescope.db` to feed the dashboard/paper workflow).
@@ -153,9 +156,11 @@ provider request-limit enforcement, provider status fields, default 12-pool cap 
 queue rotation, oversized-page overflow queueing, bounded queue-limit exclusions, pending-pool refresh via
 the documented pool-by-address endpoint, failed/stale refresh fail-closed paper rules, snapshot-version
 history and replay isolation, single-GET smoke behavior with pre-populated deferred queues, per-pool smoke
-reports, LP amount fail-closed rules, SPL mint account parsing and read-only RPC authority evidence, and
-global request-budget coverage across new_pools + pending refreshes + multiple OHLCV endpoints and retries
-without making network calls.
+reports, LP amount fail-closed rules, SPL mint account parsing and read-only RPC authority evidence,
+smoke RPC lookup capping (at most 12 selected evaluations, zero when disabled, none for deferred pools),
+credential-free RPC origin persistence, JSON-RPC envelope/account validation, and global request-budget
+coverage across new_pools + pending refreshes + multiple OHLCV endpoints and retries without making
+network calls.
 
 ## Architecture
 
@@ -324,13 +329,22 @@ Implemented adapter behavior (no API key, no sign-up, read-only GET only):
   pools `HOLD_INSUFFICIENT_DATA` and opens no forward paper trade unless additional verified evidence is
   wired. That is intentional: no critical value is guessed.
 - **Optional SPL mint/freeze authority evidence:** `memescope/solana_mint.py` contains a pure-Python SPL
-  mint account parser and a replaceable read-only `getAccountInfo` source. RPC is disabled by default with
-  no default endpoint: enabling `solana_rpc` requires an explicit HTTPS `url`; requests use one POST with
-  no API key/auth header and no retries. The parser validates owner program, 82-byte SPL layout, option
-  tags/pubkey consistency and initialization; Token-2022 accounts with any unreviewed TLV extension remain
-  UNKNOWN/HOLD with explicit evidence instead of claiming extension safety. Fresh snapshots, pending-pool
-  refreshes and stale fallback snapshots receive authority fields with source/hash/slot provenance;
-  RPC errors, malformed accounts or unverified data leave authorities UNVERIFIED/MISSING and fail closed.
+  mint account parser and a replaceable read-only `getAccountInfo` source. The guarded config namespace is
+  `mint_authority_rpc` (environment overrides `MEMESCOPE_MINT_AUTHORITY_RPC_ENABLED`,
+  `MEMESCOPE_MINT_AUTHORITY_RPC_URL`, `MEMESCOPE_MINT_AUTHORITY_RPC_TIMEOUT_SECONDS`); RPC is disabled by
+  default with no default endpoint, and enabling requires an explicit HTTPS `url`. Userinfo, query strings
+  and fragments are rejected. The raw URL stays in memory only: only a credential-free origin
+  (`scheme://host[:port]`) and safe provider label are persisted in snapshots, evidence and errors, and
+  httpx request URL logging is suppressed for the call. Requests use one POST with no API key/auth header
+  and no retries. Before authority data is trusted, the response must have JSON-RPC `2.0`, the matching
+  request id, a valid non-negative context slot, the expected account shape, valid base64 data, a supported
+  SPL/Token-2022 owner program, `executable == false`, and `space` equal to the decoded data length; every
+  mismatch or RPC error becomes UNKNOWN/HOLD. The parser validates owner program, 82-byte SPL layout,
+  option tags/pubkey consistency and initialization; Token-2022 accounts with any unreviewed TLV extension
+  remain UNKNOWN/HOLD with explicit evidence instead of claiming extension safety. Fresh snapshots,
+  pending-pool refreshes and stale fallback snapshots receive authority fields with source/hash/slot
+  provenance; RPC errors, malformed accounts or unverified data leave authorities UNVERIFIED/MISSING and
+  fail closed.
 - **Attribution:** optional live mode displays `Powered by CoinGecko` in the UI footer; README and raw
   provenance link `https://docs.coingecko.com/docs/keyless-public-api`.
 
@@ -553,9 +567,11 @@ closed-trades-only drawdown is kept alongside it under `closed_trades_only_max_d
 - Provider status in the dashboard/API shows last success, last error, latest observation, record counts,
   source freshness, and a `LIVE_PROVIDER_DATA` vs `SYNTHETIC_FIXTURE` label; it never turns synthetic
   fixtures into live evidence.
-- Solana RPC authority enrichment is optional and disabled by default with no default endpoint; it makes a
-  single read-only `getAccountInfo` POST per mint with no auth header/retry. Token-2022 accounts with any
-  unreviewed TLV extension remain UNKNOWN/HOLD, and RPC errors never become tradeable evidence.
+- Solana RPC authority enrichment is optional and disabled by default with no default endpoint under the
+  guarded `mint_authority_rpc` namespace; it makes a single read-only `getAccountInfo` POST per selected
+  mint with no auth header/retry, keeps the raw URL in memory and persists only a credential-free origin.
+  Smoke mode caps optional lookups to the 12 selected evaluations. Token-2022 accounts with any unreviewed
+  TLV extension remain UNKNOWN/HOLD, and RPC/JSON-RPC validation errors never become tradeable evidence.
 - The default per-scan evaluation cap is 12; a full 20-pool `new_pools` page defers the remainder to the
   bounded queue for later scans rather than truncating or dropping it.
 - The app has no authentication layer; non-loopback binding is refused, not exposed.

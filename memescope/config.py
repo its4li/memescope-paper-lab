@@ -292,12 +292,13 @@ class GeckoTerminalConfig(BaseModel):
         return (1 + self.ohlcv_pools_per_scan) * (1 + self.max_retries)
 
 
-class SolanaRpcConfig(BaseModel):
-    """Optional read-only Solana JSON-RPC getAccountInfo source.
+class MintAuthorityRpcConfig(BaseModel):
+    """Optional read-only Solana JSON-RPC getAccountInfo source for mint authorities.
 
     No endpoint is assumed: the URL must be supplied explicitly and RPC use
     requires ``enabled=true``. Only base-mint/freeze authority reads are made;
-    no API key, auth header, or automatic retry is used.
+    no API key, auth header, or automatic retry is used. The raw URL stays in
+    memory only; rejected URLs never echo credentials in validation errors.
     """
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
@@ -314,10 +315,16 @@ class SolanaRpcConfig(BaseModel):
         return _validate_https_base_url(value)
 
     @model_validator(mode="after")
-    def validate_explicit_endpoint(self) -> "SolanaRpcConfig":
+    def validate_explicit_endpoint(self) -> "MintAuthorityRpcConfig":
         if self.enabled and not self.url:
-            raise ValueError("solana_rpc.enabled=true requires an explicit solana_rpc.url")
+            raise ValueError(
+                "mint_authority_rpc.enabled=true requires an explicit mint_authority_rpc.url"
+            )
         return self
+
+
+# Type alias retained for callers that used the earlier class name.
+SolanaRpcConfig = MintAuthorityRpcConfig
 
 
 class Config(BaseModel):
@@ -330,7 +337,7 @@ class Config(BaseModel):
     llm: LLMConfig
     dexscreener: DexScreenerConfig = Field(default_factory=DexScreenerConfig)
     geckoterminal: GeckoTerminalConfig = Field(default_factory=GeckoTerminalConfig)
-    solana_rpc: SolanaRpcConfig = Field(default_factory=SolanaRpcConfig)
+    mint_authority_rpc: MintAuthorityRpcConfig = Field(default_factory=MintAuthorityRpcConfig)
     data_mode: Literal["demo", "dexscreener", "geckoterminal"] = "demo"
     config_path: str = ""
 
@@ -493,14 +500,14 @@ def load_config(path: str | Path | None = None, environ: dict[str, str] | None =
         llm_raw["model"] = env["MEMESCOPE_LLM_MODEL"].strip()
     data["llm"] = llm_raw
 
-    rpc_raw = dict(data.get("solana_rpc") or {})
-    if "MEMESCOPE_SOLANA_RPC_ENABLED" in env:
-        rpc_raw["enabled"] = _parse_bool(env["MEMESCOPE_SOLANA_RPC_ENABLED"])
-    if "MEMESCOPE_SOLANA_RPC_URL" in env:
-        rpc_raw["url"] = env["MEMESCOPE_SOLANA_RPC_URL"].strip()
-    if "MEMESCOPE_SOLANA_RPC_TIMEOUT_SECONDS" in env:
-        rpc_raw["timeout_seconds"] = float(env["MEMESCOPE_SOLANA_RPC_TIMEOUT_SECONDS"])
-    data["solana_rpc"] = rpc_raw
+    rpc_raw = dict(data.get("mint_authority_rpc") or {})
+    if "MEMESCOPE_MINT_AUTHORITY_RPC_ENABLED" in env:
+        rpc_raw["enabled"] = _parse_bool(env["MEMESCOPE_MINT_AUTHORITY_RPC_ENABLED"])
+    if "MEMESCOPE_MINT_AUTHORITY_RPC_URL" in env:
+        rpc_raw["url"] = env["MEMESCOPE_MINT_AUTHORITY_RPC_URL"].strip()
+    if "MEMESCOPE_MINT_AUTHORITY_RPC_TIMEOUT_SECONDS" in env:
+        rpc_raw["timeout_seconds"] = float(env["MEMESCOPE_MINT_AUTHORITY_RPC_TIMEOUT_SECONDS"])
+    data["mint_authority_rpc"] = rpc_raw
 
     config = Config.model_validate(data)
     if config.llm.enabled is not False:

@@ -3,9 +3,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import inspect
+import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -16,13 +19,74 @@ SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 SUPPORTED_MINT_OWNERS = {SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID}
 SPL_MINT_ACCOUNT_SIZE = 82
-DEFAULT_RPC_SOURCE_NAME = "solana_rpc_getAccountInfo"
+DEFAULT_RPC_SOURCE_NAME = "mint_authority_rpc_getAccountInfo"
+RPC_REQUEST_ID = 1
 _BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _RPC_USER_AGENT = "MemeScopePaperLab/0.2 (read-only; Solana getAccountInfo)"
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>()\[\],;]+", re.IGNORECASE)
+_HTTPX_LOGGER = logging.getLogger("httpx")
 
 
 class MintAccountParseError(ValueError):
     """Raised when a mint account cannot be validated safely."""
+
+
+def safe_rpc_origin(value: str) -> str:
+    """Return scheme://host[:port] without userinfo, path, query or fragment."""
+
+    text = str(value or "").strip()
+    if not text or "://" not in text:
+        return ""
+    try:
+        parsed = urlsplit(text)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return ""
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not hostname:
+        return ""
+    host = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+    if port is not None and port != 443:
+        return f"{scheme}://{host}:{port}"
+    return f"{scheme}://{host}"
+
+
+def safe_endpoint_label(value: Any, *, default: str = "") -> str:
+    """Persistable endpoint label: origin only when the value is a URL."""
+
+    text = str(value or "").strip()
+    if not text:
+        return default[:200]
+    origin = safe_rpc_origin(text)
+    if origin:
+        return origin[:200]
+    if "://" in text or any(char in text for char in "/?#@"):
+        return default[:200]
+    return text[:200]
+
+
+def safe_source_label(value: Any, *, default: str = DEFAULT_RPC_SOURCE_NAME) -> str:
+    """Persistable provider label that cannot carry a credential-bearing path."""
+
+    text = str(value or "").strip()
+    if not text:
+        return default[:80]
+    if "://" in text:
+        origin = safe_rpc_origin(text)
+        return (origin or default)[:80]
+    if any(char in text for char in "/?#@") or len(text) > 80:
+        return default[:80]
+    return text[:80]
+
+
+def redact_endpoint_urls(value: Any, *, origin: str = "") -> str:
+    """Remove URL path/query/userinfo from persisted or reported error text."""
+
+    def _replace(match: re.Match[str]) -> str:
+        return safe_rpc_origin(match.group(0)) or origin or "[rpc_url]"
+
+    return _URL_IN_TEXT_RE.sub(_replace, str(value or ""))
 
 
 def base58_encode(data: bytes) -> str:
@@ -125,6 +189,28 @@ class GetAccountInfoSource(Protocol):
         ...
 
 
+async def _post_without_httpx_url_logging(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    json_body: dict[str, Any],
+) -> httpx.Response:
+    """Keep credential-bearing RPC URLs out of HTTP client request logs."""
+
+    loggers = (_HTTPX_LOGGER, logging.getLogger("httpcore"))
+    previous_levels: list[tuple[logging.Logger, int]] = []
+    for logger in loggers:
+        previous = logger.level
+        if previous == logging.NOTSET or previous <= logging.INFO:
+            logger.setLevel(logging.WARNING)
+            previous_levels.append((logger, previous))
+    try:
+        return await client.post(url, json=json_body)
+    finally:
+        for logger, previous in previous_levels:
+            logger.setLevel(previous)
+
+
 class SolanaRpcGetAccountInfoSource:
     """Single-attempt read-only JSON-RPC getAccountInfo client (no auth, no retries)."""
 
@@ -139,10 +225,31 @@ class SolanaRpcGetAccountInfoSource:
         transport: httpx.AsyncBaseTransport | None = None,
     ):
         if not isinstance(url, str) or not url.strip():
-            raise ValueError("Solana RPC URL must be explicitly configured")
+            raise ValueError("mint authority RPC URL must be explicitly configured")
         self.url = _validate_https_base_url(url)
+        self.origin = safe_rpc_origin(self.url)
+        self.endpoint = self.origin
         self.timeout_seconds = float(timeout_seconds)
         self._transport = transport
+
+    def __repr__(self) -> str:
+        return f"SolanaRpcGetAccountInfoSource(origin={self.origin!r})"
+
+    def _sanitize_rpc_message(self, message: Any) -> str:
+        text = " ".join(str(message or "").split())
+        if self.url:
+            text = text.replace(self.url, self.origin or "[rpc_url]")
+        try:
+            path = urlsplit(self.url).path if self.url else ""
+        except ValueError:
+            path = ""
+        if path and path != "/" and path in text:
+            text = text.replace(path, "")
+        for segment in path.split("/"):
+            if len(segment) >= 4:
+                text = text.replace(segment, "[redacted]")
+        text = redact_endpoint_urls(text, origin=self.origin)
+        return text[:120]
 
     async def get_account_info(self, mint_address: str, now: datetime | None = None) -> MintAccountFetch:
         observed_at = ensure_utc(now or utcnow())
@@ -150,7 +257,7 @@ class SolanaRpcGetAccountInfoSource:
         base = {
             "mint_address": address,
             "source": self.name,
-            "endpoint": self.url,
+            "endpoint": self.origin,
             "observed_at": observed_at,
             "synthetic": bool(self.synthetic),
         }
@@ -170,13 +277,15 @@ class SolanaRpcGetAccountInfoSource:
             client_kwargs["transport"] = self._transport
         body = {
             "jsonrpc": "2.0",
-            "id": 1,
+            "id": RPC_REQUEST_ID,
             "method": "getAccountInfo",
             "params": [address, {"encoding": "base64"}],
         }
         try:
             async with httpx.AsyncClient(**client_kwargs) as client:
-                response = await client.post(self.url, json=body)
+                response = await _post_without_httpx_url_logging(
+                    client, self.url, json_body=body
+                )
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             return MintAccountFetch(
                 **base,
@@ -196,25 +305,43 @@ class SolanaRpcGetAccountInfoSource:
             return MintAccountFetch(**base, error="RPC_MALFORMED_JSON", http_status=status)
         if not isinstance(payload, dict):
             return MintAccountFetch(**base, error="RPC_MALFORMED_RESPONSE", http_status=status)
+        if payload.get("jsonrpc") != "2.0":
+            return MintAccountFetch(
+                **base, error="RPC_INVALID_JSONRPC_VERSION", http_status=status
+            )
+        response_id = payload.get("id")
+        if type(response_id) is not int or response_id != RPC_REQUEST_ID:
+            return MintAccountFetch(**base, error="RPC_ID_MISMATCH", http_status=status)
         rpc_error = payload.get("error")
         if rpc_error is not None:
             code = rpc_error.get("code") if isinstance(rpc_error, dict) else None
             message = rpc_error.get("message") if isinstance(rpc_error, dict) else str(rpc_error)
-            safe_message = " ".join(str(message or "").split())[:120]
+            safe_message = self._sanitize_rpc_message(message)
             return MintAccountFetch(
                 **base,
-                error=f"RPC_ERROR:{code}:{safe_message}" if code is not None else f"RPC_ERROR:{safe_message}",
+                error=(
+                    f"RPC_ERROR:{code}:{safe_message}"
+                    if code is not None
+                    else f"RPC_ERROR:{safe_message}"
+                ),
                 http_status=status,
             )
+        if "result" not in payload:
+            return MintAccountFetch(**base, error="RPC_MISSING_RESULT", http_status=status)
         result = payload.get("result")
         if not isinstance(result, dict):
-            return MintAccountFetch(**base, error="RPC_MISSING_RESULT", http_status=status)
-        slot: int | None = None
+            return MintAccountFetch(**base, error="RPC_INVALID_RESULT", http_status=status)
         context = result.get("context")
-        if isinstance(context, dict):
-            raw_slot = context.get("slot")
-            if isinstance(raw_slot, int) and not isinstance(raw_slot, bool) and raw_slot >= 0:
-                slot = raw_slot
+        if not isinstance(context, dict):
+            return MintAccountFetch(**base, error="RPC_MISSING_CONTEXT", http_status=status)
+        raw_slot = context.get("slot")
+        if isinstance(raw_slot, bool) or not isinstance(raw_slot, int) or raw_slot < 0:
+            return MintAccountFetch(**base, error="RPC_INVALID_SLOT", http_status=status)
+        slot = raw_slot
+        if "value" not in result:
+            return MintAccountFetch(
+                **base, error="RPC_MISSING_VALUE", http_status=status, slot=slot
+            )
         value = result.get("value")
         if value is None:
             return MintAccountFetch(**base, error="ACCOUNT_NOT_FOUND", http_status=status, slot=slot)
@@ -227,34 +354,48 @@ class SolanaRpcGetAccountInfoSource:
             return MintAccountFetch(
                 **base, error="RPC_MISSING_OWNER", http_status=status, slot=slot
             )
+        owner = owner.strip()
+        if owner not in SUPPORTED_MINT_OWNERS:
+            return MintAccountFetch(
+                **base, error="RPC_UNSUPPORTED_OWNER_PROGRAM", http_status=status, slot=slot
+            )
         data_field = value.get("data")
-        data_bytes: bytes | None = None
-        if isinstance(data_field, list) and len(data_field) == 2 and data_field[1] == "base64":
-            encoded = data_field[0]
-            if not isinstance(encoded, str):
-                return MintAccountFetch(
-                    **base, error="RPC_INVALID_ACCOUNT_DATA", http_status=status, slot=slot
-                )
-            try:
-                data_bytes = base64.b64decode(encoded, validate=True)
-            except Exception:
-                return MintAccountFetch(
-                    **base, error="RPC_INVALID_BASE64", http_status=status, slot=slot
-                )
-        elif isinstance(data_field, str):
-            try:
-                data_bytes = base64.b64decode(data_field, validate=True)
-            except Exception:
-                return MintAccountFetch(
-                    **base, error="RPC_INVALID_BASE64", http_status=status, slot=slot
-                )
-        else:
+        if not (
+            isinstance(data_field, list)
+            and len(data_field) == 2
+            and data_field[1] == "base64"
+            and isinstance(data_field[0], str)
+        ):
             return MintAccountFetch(
                 **base, error="RPC_INVALID_ACCOUNT_DATA", http_status=status, slot=slot
             )
+        try:
+            data_bytes = base64.b64decode(data_field[0], validate=True)
+        except Exception:
+            return MintAccountFetch(
+                **base, error="RPC_INVALID_BASE64", http_status=status, slot=slot
+            )
+        executable = value.get("executable")
+        if not isinstance(executable, bool):
+            return MintAccountFetch(
+                **base, error="RPC_INVALID_EXECUTABLE", http_status=status, slot=slot
+            )
+        if executable is not False:
+            return MintAccountFetch(
+                **base, error="RPC_ACCOUNT_EXECUTABLE", http_status=status, slot=slot
+            )
+        space = value.get("space")
+        if isinstance(space, bool) or not isinstance(space, int) or space < 0:
+            return MintAccountFetch(
+                **base, error="RPC_INVALID_SPACE", http_status=status, slot=slot
+            )
+        if space != len(data_bytes):
+            return MintAccountFetch(
+                **base, error="RPC_SPACE_MISMATCH", http_status=status, slot=slot
+            )
         return MintAccountFetch(
             **base,
-            owner_program=owner.strip(),
+            owner_program=owner,
             data=data_bytes,
             slot=slot,
             error=None,
@@ -284,8 +425,11 @@ def apply_mint_account_evidence(
     if ensure_utc(copied.fetched_at) < observed_now:
         copied.fetched_at = observed_now
     raw = dict(copied.raw) if isinstance(copied.raw, dict) else {}
-    source = str(_fetch_value(fetch, "source", DEFAULT_RPC_SOURCE_NAME))
-    endpoint = str(_fetch_value(fetch, "endpoint", ""))[:200]
+    source = safe_source_label(
+        _fetch_value(fetch, "source", DEFAULT_RPC_SOURCE_NAME),
+        default=DEFAULT_RPC_SOURCE_NAME,
+    )
+    endpoint = safe_endpoint_label(_fetch_value(fetch, "endpoint", ""), default="")
     fetch_observed = _fetch_value(fetch, "observed_at", observed_now)
     try:
         fetch_observed_iso = to_iso(ensure_utc(fetch_observed)) if fetch_observed else to_iso(observed_now)
@@ -296,7 +440,7 @@ def apply_mint_account_evidence(
         slot = None
     error = _fetch_value(fetch, "error", None)
     if isinstance(error, str) and error.strip():
-        error = " ".join(error.split())[:240]
+        error = redact_endpoint_urls(" ".join(error.split()), origin=endpoint)[:240]
     else:
         error = None
     owner_program = _fetch_value(fetch, "owner_program", None)
@@ -425,6 +569,16 @@ async def fetch_mint_account_info(
     mint_address: str,
     now: datetime,
 ) -> MintAccountFetch:
+    fallback_source = safe_source_label(
+        getattr(source, "name", DEFAULT_RPC_SOURCE_NAME),
+        default=DEFAULT_RPC_SOURCE_NAME,
+    )
+    fallback_endpoint = safe_endpoint_label(
+        getattr(source, "origin", None)
+        or getattr(source, "endpoint", None)
+        or getattr(source, "url", ""),
+        default="",
+    )
     method = getattr(source, "get_account_info", None)
     if method is None:
         method = getattr(source, "getAccountInfo", None)
@@ -433,8 +587,8 @@ async def fetch_mint_account_info(
     if method is None:
         return MintAccountFetch(
             mint_address=mint_address,
-            source=str(getattr(source, "name", DEFAULT_RPC_SOURCE_NAME)),
-            endpoint=str(getattr(source, "endpoint", ""))[:200],
+            source=fallback_source,
+            endpoint=fallback_endpoint,
             observed_at=ensure_utc(now),
             error="RPC_SOURCE_MISSING_GET_ACCOUNT_INFO",
         )
@@ -449,13 +603,31 @@ async def fetch_mint_account_info(
     except Exception as exc:
         return MintAccountFetch(
             mint_address=mint_address,
-            source=str(getattr(source, "name", DEFAULT_RPC_SOURCE_NAME)),
-            endpoint=str(getattr(source, "endpoint", ""))[:200],
+            source=fallback_source,
+            endpoint=fallback_endpoint,
             observed_at=ensure_utc(now),
             error=f"RPC_SOURCE_ERROR:{type(exc).__name__}",
         )
     if isinstance(result, MintAccountFetch):
-        return result
+        safe_fetch_source = safe_source_label(result.source, default=fallback_source)
+        safe_fetch_endpoint = safe_endpoint_label(result.endpoint, default=fallback_endpoint)
+        safe_fetch_error = (
+            redact_endpoint_urls(result.error, origin=safe_fetch_endpoint)[:240]
+            if isinstance(result.error, str) and result.error.strip()
+            else result.error
+        )
+        return MintAccountFetch(
+            mint_address=result.mint_address,
+            source=safe_fetch_source,
+            endpoint=safe_fetch_endpoint,
+            observed_at=result.observed_at,
+            owner_program=result.owner_program,
+            data=result.data,
+            slot=result.slot,
+            error=safe_fetch_error,
+            http_status=result.http_status,
+            synthetic=result.synthetic,
+        )
     if isinstance(result, dict) or hasattr(result, "__dict__"):
         try:
             observed_raw = _fetch_value(result, "observed_at", now)
@@ -485,14 +657,21 @@ async def fetch_mint_account_info(
                         data_value = None
             return MintAccountFetch(
                 mint_address=str(_fetch_value(result, "mint_address", mint_address)),
-                source=str(
-                    _fetch_value(
-                        result, "source", getattr(source, "name", DEFAULT_RPC_SOURCE_NAME)
-                    )
+                source=safe_source_label(
+                    _fetch_value(result, "source", fallback_source),
+                    default=fallback_source,
                 ),
-                endpoint=str(
-                    _fetch_value(result, "endpoint", getattr(source, "url", ""))
-                )[:200],
+                endpoint=safe_endpoint_label(
+                    _fetch_value(
+                        result,
+                        "endpoint",
+                        _fetch_value(result, "origin", None)
+                        or getattr(source, "origin", None)
+                        or getattr(source, "endpoint", None)
+                        or getattr(source, "url", ""),
+                    ),
+                    default=fallback_endpoint,
+                ),
                 observed_at=ensure_utc(observed_value),
                 owner_program=owner_value if isinstance(owner_value, str) else None,
                 data=data_value if isinstance(data_value, (bytes, bytearray)) else None,
@@ -505,8 +684,8 @@ async def fetch_mint_account_info(
             pass
     return MintAccountFetch(
         mint_address=mint_address,
-        source=str(getattr(source, "name", DEFAULT_RPC_SOURCE_NAME)),
-        endpoint=str(getattr(source, "url", ""))[:200],
+        source=fallback_source,
+        endpoint=fallback_endpoint,
         observed_at=ensure_utc(now),
         error="RPC_INVALID_SOURCE_RESULT",
     )

@@ -9,7 +9,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from memescope.config import SolanaRpcConfig
+from memescope.config import MintAuthorityRpcConfig
 from memescope.db import Database, json_dumps
 from memescope.models import TokenSnapshot, to_iso
 from memescope.paper import PaperEngine
@@ -52,6 +52,37 @@ def mint_account_bytes(
         + _option(freeze_authority)
         + extra
     )
+
+
+def rpc_account_response(
+    account_data: bytes,
+    *,
+    jsonrpc: str = "2.0",
+    response_id=1,
+    slot=12345,
+    owner: str = SPL_TOKEN_PROGRAM_ID,
+    executable: object = False,
+    space: object = None,
+    data_field: object = None,
+    include_context: bool = True,
+    include_value: bool = True,
+) -> dict:
+    account = {
+        "owner": owner,
+        "data": (
+            data_field
+            if data_field is not None
+            else [base64.b64encode(account_data).decode("ascii"), "base64"]
+        ),
+        "executable": executable,
+        "space": len(account_data) if space is None else space,
+    }
+    result = {}
+    if include_context:
+        result["context"] = {"slot": slot}
+    if include_value:
+        result["value"] = account
+    return {"jsonrpc": jsonrpc, "id": response_id, "result": result}
 
 
 def _good_without_authorities() -> TokenSnapshot:
@@ -146,17 +177,25 @@ def test_parse_spl_mint_account_validates_option_tags_and_consistency():
 
 
 def test_rpc_config_requires_explicit_url_only_when_enabled():
-    disabled = SolanaRpcConfig()
+    disabled = MintAuthorityRpcConfig()
     assert disabled.enabled is False
     assert disabled.url == ""
-    with pytest.raises(ValidationError, match="explicit solana_rpc.url"):
-        SolanaRpcConfig(enabled=True)
+    with pytest.raises(ValidationError, match="explicit mint_authority_rpc.url"):
+        MintAuthorityRpcConfig(enabled=True)
     with pytest.raises(ValidationError, match="https"):
-        SolanaRpcConfig(enabled=True, url="http://rpc.example.invalid")
+        MintAuthorityRpcConfig(enabled=True, url="http://rpc.example.invalid")
     with pytest.raises(ValidationError, match="userinfo"):
-        SolanaRpcConfig(enabled=True, url="https://user:secret@rpc.example.invalid")
-    enabled = SolanaRpcConfig(enabled=True, url="https://rpc.example.invalid")
+        MintAuthorityRpcConfig(enabled=True, url="https://user:secret@rpc.example.invalid")
+    with pytest.raises(ValidationError, match="query"):
+        MintAuthorityRpcConfig(enabled=True, url="https://rpc.example.invalid?token=pathsecret")
+    with pytest.raises(ValidationError, match="fragment"):
+        MintAuthorityRpcConfig(enabled=True, url="https://rpc.example.invalid#pathsecret")
+    enabled = MintAuthorityRpcConfig(enabled=True, url="https://rpc.example.invalid")
     assert enabled.url == "https://rpc.example.invalid"
+    path_enabled = MintAuthorityRpcConfig(
+        enabled=True, url="https://rpc.example.invalid/v1/provider-path"
+    )
+    assert path_enabled.url.endswith("/v1/provider-path")
     with pytest.raises(ValueError, match="explicitly configured"):
         SolanaRpcGetAccountInfoSource("")
 
@@ -171,20 +210,7 @@ def test_rpc_get_account_info_is_single_readonly_request_without_auth():
         assert body["method"] == "getAccountInfo"
         assert body["params"][0] == "MintAddress111111111111111111111111111111111"
         assert body["params"][1] == {"encoding": "base64"}
-        return httpx.Response(
-            200,
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "result": {
-                    "context": {"slot": 12345},
-                    "value": {
-                        "owner": SPL_TOKEN_PROGRAM_ID,
-                        "data": [base64.b64encode(account_data).decode("ascii"), "base64"],
-                    },
-                },
-            },
-        )
+        return httpx.Response(200, json=rpc_account_response(account_data))
 
     source = SolanaRpcGetAccountInfoSource(
         "https://rpc.example.invalid",
@@ -206,6 +232,7 @@ def test_rpc_get_account_info_is_single_readonly_request_without_auth():
     assert result.data == account_data
     assert result.slot == 12345
     assert result.source == DEFAULT_RPC_SOURCE_NAME
+    assert result.endpoint == "https://rpc.example.invalid"
     assert result.observed_at == FIXED_NOW
 
 
@@ -269,6 +296,261 @@ def test_rpc_network_error_is_reported_without_retry():
     result = asyncio.run(source.get_account_info("MintAddress111111111111111111111111111111111", FIXED_NOW))
     assert calls["count"] == 1
     assert result.error == "RPC_NETWORK_ERROR:ReadTimeout"
+
+
+def _invalid_rpc_payload(case: str) -> tuple[dict, bytes]:
+    account_data = mint_account_bytes(mint_authority=None, freeze_authority=None)
+    if case == "wrong_version":
+        return rpc_account_response(account_data, jsonrpc="1.0"), account_data
+    if case == "wrong_id":
+        return rpc_account_response(account_data, response_id=2), account_data
+    if case == "string_id":
+        return rpc_account_response(account_data, response_id="1"), account_data
+    if case == "missing_context":
+        return rpc_account_response(account_data, include_context=False), account_data
+    if case == "missing_slot":
+        payload = rpc_account_response(account_data)
+        payload["result"]["context"] = {}
+        return payload, account_data
+    if case == "negative_slot":
+        return rpc_account_response(account_data, slot=-1), account_data
+    if case == "bool_slot":
+        return rpc_account_response(account_data, slot=True), account_data
+    if case == "wrong_owner":
+        return rpc_account_response(account_data, owner="11111111111111111111111111111111"), account_data
+    if case == "bad_data_shape":
+        return rpc_account_response(account_data, data_field="not-a-list"), account_data
+    if case == "bad_base64":
+        return rpc_account_response(account_data, data_field=["not-base64!!", "base64"]), account_data
+    if case == "executable_true":
+        return rpc_account_response(account_data, executable=True), account_data
+    if case == "missing_executable":
+        payload = rpc_account_response(account_data)
+        payload["result"]["value"].pop("executable")
+        return payload, account_data
+    if case == "space_mismatch":
+        return rpc_account_response(account_data, space=len(account_data) + 1), account_data
+    if case == "missing_space":
+        payload = rpc_account_response(account_data)
+        payload["result"]["value"].pop("space")
+        return payload, account_data
+    if case == "missing_value":
+        return rpc_account_response(account_data, include_value=False), account_data
+    if case == "missing_result":
+        payload = rpc_account_response(account_data)
+        payload.pop("result")
+        return payload, account_data
+    raise AssertionError(case)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_error"),
+    [
+        ("wrong_version", "RPC_INVALID_JSONRPC_VERSION"),
+        ("wrong_id", "RPC_ID_MISMATCH"),
+        ("string_id", "RPC_ID_MISMATCH"),
+        ("missing_context", "RPC_MISSING_CONTEXT"),
+        ("missing_slot", "RPC_INVALID_SLOT"),
+        ("negative_slot", "RPC_INVALID_SLOT"),
+        ("bool_slot", "RPC_INVALID_SLOT"),
+        ("wrong_owner", "RPC_UNSUPPORTED_OWNER_PROGRAM"),
+        ("bad_data_shape", "RPC_INVALID_ACCOUNT_DATA"),
+        ("bad_base64", "RPC_INVALID_BASE64"),
+        ("executable_true", "RPC_ACCOUNT_EXECUTABLE"),
+        ("missing_executable", "RPC_INVALID_EXECUTABLE"),
+        ("space_mismatch", "RPC_SPACE_MISMATCH"),
+        ("missing_space", "RPC_INVALID_SPACE"),
+        ("missing_value", "RPC_MISSING_VALUE"),
+        ("missing_result", "RPC_MISSING_RESULT"),
+    ],
+)
+def test_rpc_response_validation_rejects_invalid_json_rpc_fields_without_trusting(
+    case, expected_error
+):
+    payload, _ = _invalid_rpc_payload(case)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    source = SolanaRpcGetAccountInfoSource(
+        "https://rpc.example.invalid",
+        transport=httpx.MockTransport(handler),
+    )
+    result = asyncio.run(
+        source.get_account_info(
+            "MintAddress111111111111111111111111111111111", FIXED_NOW
+        )
+    )
+    assert result.error == expected_error
+    assert result.data is None
+    assert result.owner_program is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wrong_version",
+        "wrong_id",
+        "missing_slot",
+        "negative_slot",
+        "executable_true",
+        "space_mismatch",
+        "wrong_owner",
+    ],
+)
+def test_invalid_json_rpc_responses_remain_hold_and_never_verified_safe(config, case):
+    snapshot = _good_without_authorities()
+    provider = _FixtureRefreshProvider(
+        [ProviderBatch(snapshots=[snapshot], errors=[], source="fixture", synthetic=True, requests_used=1)],
+        [],
+    )
+    payload, _ = _invalid_rpc_payload(case)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    source = SolanaRpcGetAccountInfoSource(
+        "https://rpc.example.invalid",
+        transport=httpx.MockTransport(handler),
+    )
+    db, paper, scanner = _build_scanner(config, provider, source)
+    outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    assert outcome.held == 1
+    assert outcome.passed == 0
+    row = db.fetchone("SELECT payload_json FROM snapshots ORDER BY id DESC LIMIT 1")
+    stored = TokenSnapshot.model_validate(json.loads(row["payload_json"]))
+    assert stored.raw["authority_evidence"]["status"] == "RPC_ERROR"
+    assert stored.raw["authority_evidence"]["verified"] is False
+    for name in ("mint_authority", "freeze_authority"):
+        field = stored.fields.get(name)
+        assert field is None or field.verified is False
+    assessment = db.fetchone("SELECT label, missing_critical_json FROM assessments ORDER BY id DESC LIMIT 1")
+    assert assessment["label"] == "HOLD_INSUFFICIENT_DATA"
+    assert "mint_authority" in json.loads(assessment["missing_critical_json"])
+    assert paper.get_open_position() is None
+
+
+def test_rpc_path_secret_never_reaches_database_snapshots_or_logs(config, caplog):
+    import logging
+
+    secret = "FAKERPCPSECRET9988"
+    raw_url = f"https://rpc.example.invalid/v1/{secret}"
+    config.mint_authority_rpc = MintAuthorityRpcConfig(enabled=True, url=raw_url)
+    snapshot = _good_without_authorities()
+    provider = _FixtureRefreshProvider(
+        [ProviderBatch(snapshots=[snapshot], errors=[], source="fixture", synthetic=True, requests_used=1)],
+        [],
+    )
+    account_data = mint_account_bytes(mint_authority=None, freeze_authority=None)
+    requests_seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(request)
+        return httpx.Response(200, json=rpc_account_response(account_data, slot=42))
+
+    source = SolanaRpcGetAccountInfoSource(raw_url, transport=httpx.MockTransport(handler))
+    assert source.url == raw_url
+    assert source.origin == "https://rpc.example.invalid"
+    db, paper, scanner = _build_scanner(config, provider, source)
+    with caplog.at_level(logging.DEBUG):
+        outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    assert outcome.passed == 1
+    assert len(requests_seen) == 1
+    assert requests_seen[0].url.path == f"/v1/{secret}"
+    assert secret not in caplog.text
+    assert raw_url not in caplog.text
+
+    for row in db.fetchall("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"):
+        table = str(row["name"])
+        safe_table = table.replace('"', '""')
+        for record in db.fetchall(f'SELECT * FROM "{safe_table}"'):
+            for value in tuple(record):
+                if isinstance(value, (str, bytes)):
+                    text = value.decode("utf-8", errors="ignore") if isinstance(value, bytes) else value
+                    assert secret not in text, (table, text)
+
+    stored_row = db.fetchone("SELECT payload_json FROM snapshots ORDER BY id DESC LIMIT 1")
+    stored = TokenSnapshot.model_validate(json.loads(stored_row["payload_json"]))
+    assert stored.fields["mint_authority"].endpoint == "https://rpc.example.invalid"
+    assert stored.raw["authority_evidence"]["endpoint"] == "https://rpc.example.invalid"
+    assert secret not in json.dumps(stored.serializable())
+    assert paper.get_open_position() is not None
+
+
+def test_rpc_error_message_with_url_path_does_not_leak_secret(config, caplog):
+    import logging
+
+    secret = "FAKERPCERRORTOKEN4455"
+    raw_url = f"https://rpc.example.invalid/v1/{secret}"
+    config.mint_authority_rpc = MintAuthorityRpcConfig(enabled=True, url=raw_url)
+    snapshot = _good_without_authorities()
+    provider = _FixtureRefreshProvider(
+        [ProviderBatch(snapshots=[snapshot], errors=[], source="fixture", synthetic=True, requests_used=1)],
+        [],
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {"code": -32602, "message": f"invalid request to {raw_url} for {secret}"},
+            },
+        )
+
+    source = SolanaRpcGetAccountInfoSource(raw_url, transport=httpx.MockTransport(handler))
+    db, paper, scanner = _build_scanner(config, provider, source)
+    with caplog.at_level(logging.DEBUG):
+        outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    assert outcome.held == 1
+    assert secret not in caplog.text
+    assert raw_url not in caplog.text
+    stored_row = db.fetchone("SELECT payload_json FROM snapshots ORDER BY id DESC LIMIT 1")
+    stored_text = str(stored_row["payload_json"])
+    assert secret not in stored_text
+    assert raw_url not in stored_text
+    stored = TokenSnapshot.model_validate(json.loads(stored_text))
+    assert stored.raw["authority_evidence"]["status"] == "RPC_ERROR"
+    assert stored.raw["authority_evidence"]["verified"] is False
+    assert stored.raw["authority_evidence"]["endpoint"] == "https://rpc.example.invalid"
+    assert paper.get_open_position() is None
+
+
+def test_injected_fetch_endpoint_and_error_are_sanitized_to_origin(config):
+    secret = "INJECTEDFAKESECRET7788"
+    raw_url = f"https://rpc.example.invalid/v1/{secret}"
+    snapshot = _good_without_authorities()
+    provider = _FixtureRefreshProvider(
+        [ProviderBatch(snapshots=[snapshot], errors=[], source="fixture", synthetic=True, requests_used=1)],
+        [],
+    )
+
+    class _RawEndpointSource:
+        name = "mint_authority_rpc_getAccountInfo"
+        synthetic = False
+
+        async def get_account_info(self, mint_address, now):
+            return MintAccountFetch(
+                mint_address=mint_address,
+                source=self.name,
+                endpoint=raw_url,
+                observed_at=now,
+                error=f"RPC error at {raw_url}",
+            )
+
+    db, paper, scanner = _build_scanner(config, provider, _RawEndpointSource())
+    outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    assert outcome.held == 1
+    stored_row = db.fetchone("SELECT payload_json FROM snapshots ORDER BY id DESC LIMIT 1")
+    assert secret not in stored_row["payload_json"]
+    assert raw_url not in stored_row["payload_json"]
+    stored = TokenSnapshot.model_validate(json.loads(stored_row["payload_json"]))
+    evidence = stored.raw["authority_evidence"]
+    assert evidence["status"] == "RPC_ERROR"
+    assert evidence["endpoint"] == "https://rpc.example.invalid"
+    assert secret not in evidence["error"]
+    assert paper.get_open_position() is None
 
 
 class _FakeMintSource:
