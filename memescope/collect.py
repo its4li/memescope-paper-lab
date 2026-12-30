@@ -109,7 +109,16 @@ class BoundedCollector:
             "scans_requested": self.max_scans,
             "scans_attempted": len(scans),
             "scans_completed": sum(1 for item in scans if item["status"] == "COMPLETED"),
-            "scans_with_errors": sum(1 for item in scans if item["status"] != "COMPLETED"),
+            "scans_partial": sum(
+                1
+                for item in scans
+                if item["status"] in {"COMPLETED_PARTIAL", "COMPLETED_PARTIAL_WITH_ERRORS"}
+            ),
+            "scans_with_errors": sum(
+                1
+                for item in scans
+                if item["errors"] or item["status"] == "COMPLETED_PARTIAL_WITH_ERRORS"
+            ),
             "scans_failed": sum(1 for item in scans if item["status"] == "FAILED"),
             "stopped_early": stopped_early,
             "interval_seconds": self.interval_seconds,
@@ -187,6 +196,16 @@ def build_live_scanner(config: Config, *, db_path: str | None = None) -> Scanner
     paper.ensure_portfolio(utcnow())
     risk = RiskEngine(config)
     return Scanner(db=db, config=config, provider=provider, risk=risk, paper=paper)
+
+
+def _collection_exit_code(result: dict[str, Any]) -> int:
+    has_scan_issue = (
+        result["scans_partial"] > 0
+        or result["scans_with_errors"] > 0
+        or result["scans_failed"] > 0
+    )
+    has_completed_work = result["scans_completed"] > 0 or bool(result["stopped_early"])
+    return 0 if has_completed_work and not has_scan_issue else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -281,10 +300,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
         return 1
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
-    ok = result["scans_failed"] == 0 and (
-        result["scans_completed"] > 0 or bool(result["stopped_early"])
-    )
-    return 0 if ok else 1
+    return _collection_exit_code(result)
 
 
 if __name__ == "__main__":

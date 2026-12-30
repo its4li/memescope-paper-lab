@@ -324,6 +324,409 @@ class AppServices:
             },
         }
 
+    def product_readiness(self) -> dict[str, Any]:
+        """Summarize actual local data coverage; never probes a provider."""
+
+        now = utcnow()
+        latest_scan = self.db.fetchone(
+            "SELECT id, status, started_at, finished_at FROM scans ORDER BY id DESC LIMIT 1"
+        )
+        snapshots: list[TokenSnapshot] = []
+        if latest_scan is not None:
+            rows = self.db.fetchall(
+                "SELECT payload_json FROM snapshots WHERE scan_id = ? AND synthetic = 0 ORDER BY id DESC LIMIT 200",
+                (int(latest_scan["id"]),),
+            )
+            for row in rows:
+                try:
+                    snapshots.append(TokenSnapshot.model_validate(json_loads(row["payload_json"], {})))
+                except Exception:
+                    continue
+
+        required_fields = list(self.config.scoring.critical_fields)
+        field_coverage: dict[str, dict[str, int | str]] = {}
+        for field_name in required_fields:
+            available = 0
+            for snapshot in snapshots:
+                usable, _ = snapshot.field_is_usable(
+                    field_name,
+                    now,
+                    self.config.app.stale_after_seconds,
+                    expected_chain=snapshot.chain,
+                    expected_token_address=snapshot.token_address,
+                    expected_pair_address=snapshot.pair_address,
+                )
+                available += int(usable)
+            field_coverage[field_name] = {
+                "status": "AVAILABLE" if available == len(snapshots) and snapshots else (
+                    "PARTIAL" if available else "MISSING"
+                ),
+                "available_snapshots": available,
+                "latest_scan_snapshots": len(snapshots),
+            }
+        fully_ready_candidates = 0
+        for snapshot in snapshots:
+            all_present = True
+            for field_name in required_fields:
+                usable, _ = snapshot.field_is_usable(
+                    field_name,
+                    now,
+                    self.config.app.stale_after_seconds,
+                    expected_chain=snapshot.chain,
+                    expected_token_address=snapshot.token_address,
+                    expected_pair_address=snapshot.pair_address,
+                )
+                if not usable:
+                    all_present = False
+                    break
+            fully_ready_candidates += int(all_present)
+
+        birdeye_holder_field_verified_ever = False
+        solana_holder_field_verified_ever = False
+        for row in self.db.fetchall(
+            "SELECT payload_json FROM snapshots WHERE synthetic = 0 ORDER BY id DESC LIMIT 2000"
+        ):
+            try:
+                payload = json_loads(row["payload_json"], {})
+                field = (payload.get("fields") or {}).get("top10_holder_pct") or {}
+                if (
+                    field.get("source") == "birdeye_holder_wallet"
+                    and field.get("verified") is True
+                    and isinstance(field.get("raw_hash"), str)
+                    and len(field["raw_hash"]) == 64
+                ):
+                    birdeye_holder_field_verified_ever = True
+                evidence = (payload.get("raw") or {}).get("holder_concentration_evidence") or {}
+                if (
+                    field.get("source") == "configured_rpc"
+                    and field.get("verified") is True
+                    and evidence.get("status") == "VERIFIED"
+                    and isinstance(evidence.get("slot"), int)
+                    and isinstance(evidence.get("raw_hash"), str)
+                    and len(evidence["raw_hash"]) == 64
+                ):
+                    solana_holder_field_verified_ever = True
+                if birdeye_holder_field_verified_ever and solana_holder_field_verified_ever:
+                    break
+            except Exception:
+                continue
+
+        freshness = self.provider_freshness()
+        paper_candidate_count = 0
+        if latest_scan is not None:
+            candidate_row = self.db.fetchone(
+                "SELECT COUNT(*) AS c FROM assessments WHERE scan_id = ? AND synthetic = 0 AND label = 'PAPER_BUY_CANDIDATE'",
+                (int(latest_scan["id"]),),
+            )
+            paper_candidate_count = int(candidate_row["c"]) if candidate_row else 0
+        reconciliation = self.paper.reconcile()
+        missing_everywhere = [
+            name for name, item in field_coverage.items()
+            if item["status"] == "MISSING"
+        ]
+        blockers = [f"CRITICAL_FIELD_MISSING:{name}" for name in missing_everywhere]
+        if not snapshots:
+            blockers.insert(0, "NO_LIVE_SNAPSHOTS_IN_LATEST_SCAN")
+        if freshness.get("synthetic"):
+            blockers.insert(0, "CURRENT_PROVIDER_IS_SYNTHETIC")
+        elif freshness.get("source_freshness") != "FRESH":
+            blockers.insert(0, "LIVE_MARKET_DATA_NOT_FRESH")
+        if not self.config.live_paper.enabled:
+            blockers.append("LIVE_PAPER_MODE_DISABLED")
+        if self.config.live_paper.require_order_quotes and not self.config.quote.enabled:
+            blockers.append("REQUIRED_LIVE_QUOTES_DISABLED")
+        if paper_candidate_count == 0:
+            blockers.append("NO_PAPER_BUY_CANDIDATE_IN_LATEST_SCAN")
+        if not reconciliation.get("ok"):
+            blockers.append("PAPER_LEDGER_RECONCILIATION_FAILED")
+
+        cfg = self.config.birdeye_holder
+        holder_credential_configured = bool(cfg.api_key and cfg.api_key.get_secret_value())
+        if birdeye_holder_field_verified_ever:
+            holder_entitlement_status = "VERIFIED_BY_SUCCESSFUL_RESPONSE"
+        elif not cfg.enabled and not holder_credential_configured:
+            holder_entitlement_status = "NOT_CONFIGURED_OPTIONAL"
+        else:
+            holder_entitlement_status = "UNVERIFIED"
+        birdeye = {
+            "configured_enabled": bool(cfg.enabled),
+            "credential_configured": holder_credential_configured,
+            "entitlement_status": holder_entitlement_status,
+            "endpoint": "/defi/v3/token/holder",
+            "mode": "wallet",
+            "expected_cost_cu_per_request": 30,
+            "max_requests_per_scan": int(cfg.max_requests_per_scan),
+            "monthly_compute_unit_budget": int(cfg.monthly_compute_unit_budget),
+            "monthly_usage": self.scanner._holder_monthly_usage(now),
+            "note": (
+                "Optional enrichment is disabled because no API key is configured; no request or CU is used. "
+                "top10_holder_pct remains missing and risk stays fail-closed until another verified source "
+                "provides it."
+                if not cfg.enabled and not holder_credential_configured and not birdeye_holder_field_verified_ever
+                else "Public docs list this endpoint on Standard; this account's entitlement is "
+                "unverified until a successful authorized response is observed."
+            ),
+        }
+        top10_holder_source_assessment = {
+            "status": "OPT_IN_IMPLEMENTED_FAIL_CLOSED",
+            "method": "getProgramAccounts",
+            "supply_method": "getTokenSupply",
+            "enabled": bool(self.config.mint_authority_rpc.holder_concentration_enabled),
+            "verified_response_seen": solana_holder_field_verified_ever,
+            "note": (
+                "مسیر opt-in بی‌کلید از یک endpoint صریح، getTokenSupply و getProgramAccounts را با "
+                "commitment=finalized می‌خواند؛ فقط slotهای دقیقاً برابر و تطبیق جمع raw balanceها "
+                "با supply پذیرفته می‌شود. minContextSlot فقط حداقل است و slot بزرگ‌تر پذیرفته نمی‌شود. "
+                "پاسخ ناقص، slot متفاوت، supply نامنطبق، mint بومی Wrapped SOL، Token-2022 extension "
+                "نامطمئن، timeout یا خطای RPC یعنی UNKNOWN/HOLD. pool/treasury/PDA حذف نمی‌شوند؛ "
+                "owner authority معادل هویت انسان نیست."
+            ),
+        }
+        solana_holder_rpc = {
+            "configured_enabled": bool(self.config.mint_authority_rpc.holder_concentration_enabled),
+            "rpc_endpoint_configured": bool(
+                self.config.mint_authority_rpc.enabled and self.config.mint_authority_rpc.url
+            ),
+            "endpoint": "configured_rpc",
+            "commitment": "finalized",
+            "slot_policy": "EXACT_EQUAL_CONTEXT_SLOTS_ONLY",
+            "raw_supply_reconciliation_required": True,
+            "max_mints_per_scan": int(self.config.mint_authority_rpc.holder_max_mints_per_scan),
+            "verified_response_seen": solana_holder_field_verified_ever,
+            "note": (
+                "روشن‌شدن نیازمند URL صریح همان RPC authority است؛ endpoint پیش‌فرض یا کلید ندارد. "
+                "فقط MetadataPointer/TokenMetadata در mint و ImmutableOwner در token account مجازند؛ "
+                "extensionهای ناشناخته، confidential و withheld-fee رد می‌شوند."
+            ),
+        }
+        rugcheck_holder_source_assessment = {
+            "status": "UNSUPPORTED_FAIL_CLOSED",
+            "endpoint": "GET /v1/tokens/{mint}/report",
+            "holder_basis": "top_20_token_accounts_with_owner",
+            "refresh": "paid_only",
+            "note": (
+                "گزارش عمومی RugCheck فقط ۲۰ token account بزرگ‌تر را مانند getTokenLargestAccounts با owner می‌دهد، "
+                "نه فهرست کامل walletها؛ چند account یک owner می‌تواند رتبهٔ top10 wallet را عوض کند. "
+                "قاعدهٔ حذف pool/authority/treasury از درصدها مستند نیست. گزارش رایگان تا ۱۰ دقیقه cache می‌شود، "
+                "refresh پولی است و زمان/slot snapshot در پاسخ مستند نشده؛ نمونهٔ read-only هم topHolders=null داشت. "
+                "پس top10_holder_pct همچنان UNKNOWN/HOLD می‌ماند."
+            ),
+            "viable_path": (
+                "مسیر اختیاری Solana RPC با URL صریح، برابری دقیق slotهای finalized و تطبیق کامل raw supply؛ "
+                "یا adapter اختیاری Birdeye در wallet mode پس از کلید مجاز و تأیید entitlement؛ "
+                "یا provider ایندکس‌شده‌ای با فهرست کامل walletها، snapshot و قواعد حذف مستند."
+            ),
+        }
+        lp_lock_source_assessment = {
+            "status": "NO_SOURCE_MEETS_REQUIRED_CONTRACT",
+            "risk_fields": ["lp_lock_verifiable", "lp_locked_usd", "lp_burned_usd"],
+            "raydium": {
+                "status": "PARTIAL_EVIDENCE_NOT_ACCEPTED",
+                "endpoint": "GET https://api-v3.raydium.io/pools/info/ids",
+                "supported_burn_and_earn_pool_types": ["CPMM", "CLMM_FULL_RANGE"],
+                "reported_signal": "burnPercent",
+                "signal_semantics": "share_of_pool_liquidity_locked_via_burn_and_earn",
+                "declared_in_pool_info_openapi": False,
+                "cache_seconds": 60,
+                "documented_typical_staleness": "1-5 minutes",
+                "per_record_slot_or_as_of": False,
+                "independent_locked_and_burned_usd": False,
+            },
+            "raydium_lock_program": {
+                "status": "ONCHAIN_IDL_ID_KNOWN_BUT_DEPLOYED_LAYOUT_UNPROVEN",
+                "program_id": "LockrWmn6K5twhz3y9w1dQERbmgSaRkfnTeTKbpofwE",
+                "idl_account": "HzLkUWn57cdtyQNQLJpyu2EPF8qQAiGt4iuiEo1XnEFK",
+                "public_source_available": False,
+                "on_chain_idl_fetch_documented": True,
+                "idl_authority_independent_of_program_upgrade_authority": True,
+                "on_chain_idl_verified_against_deployed_bytecode": False,
+                "archived_idl_index_lists_lock": False,
+                "required_validation": [
+                    "pin a layout tied to the exact deployed Lock program bytecode/version, not only its mutable IDL account",
+                    "verify lock-account-to-pool/mint relationships and permanent-lock semantics against the deployed program",
+                    "enumerate all matching lock/burn accounts at an exact finalized slot with a completeness proof",
+                    "derive locked USD and actually burned USD separately without treating escrow-lock as token burn",
+                ],
+            },
+            "lp_mint_zero_supply_route": {
+                "status": "REJECTED_AS_IRREVOCABLE_BURN_PROOF",
+                "candidate_invariant": "pool_bound_lp_mint_raw_supply_equals_zero",
+                "zero_supply_proves": "no LP mint units outstanding at the observed slot only",
+                "zero_supply_does_not_prove": "permanent inability to issue LP again or independently valued locked/burned USD",
+                "deployed_program_version_verified": False,
+                "live_rpc_sample_performed": False,
+                "classes": {
+                    "raydium_amm_v4": {
+                        "program_id": "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
+                        "source_commit": "4287e6fc88afa10554db0e1bfe61704a131b0f10",
+                        "pool_lp_mint_field": "AmmInfo.lp_mint",
+                        "lp_mint_authority": "AMM authority PDA",
+                        "deposit_can_mint_lp": True,
+                        "source_url": "https://github.com/raydium-io/raydium-amm/blob/4287e6fc88afa10554db0e1bfe61704a131b0f10/program/src/processor.rs",
+                    },
+                    "raydium_cpmm": {
+                        "program_id": "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C",
+                        "source_commit": "4de13496fb3d80a69265cc9765f497f13a877908",
+                        "pool_lp_mint_field": "PoolState.lp_mint",
+                        "lp_mint_authority": "shared CPMM authority PDA",
+                        "deposit_can_mint_lp": True,
+                        "pool_lp_supply_equals_mint_supply": False,
+                        "source_url": "https://github.com/raydium-io/raydium-cp-swap/blob/4de13496fb3d80a69265cc9765f497f13a877908/programs/cp-swap/src/instructions/deposit.rs",
+                    },
+                    "raydium_clmm_full_range": {
+                        "status": "NOT_APPLICABLE",
+                        "reason": "Burn & Earn locks a position NFT; a fungible LP-mint zero-supply test is not its position-state proof.",
+                    },
+                },
+                "cpmm_supply_note": "Official CPMM docs distinguish internal PoolState.lp_supply from the LP mint supply; the internal value includes 100 base units that are not minted.",
+                "required_before_any_future_acceptance": [
+                    "bind the pool state to the LP mint and verify both account owners/program IDs",
+                    "read pool state and raw LP mint at the exact same finalized slot",
+                    "require raw mint supply zero and mint_authority=None",
+                    "attest deployed program version and prove no alternate issuance, re-enable, or withdrawal path",
+                    "compute locked and actually burned USD separately from complete pool-specific state",
+                ],
+            },
+            "meteora_dlmm": {
+                "status": "PINNED_IDL_LAYOUT_ONLY_DEPLOYMENT_AND_COMPLETENESS_UNPROVEN",
+                "program_id": "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",
+                "idl_source_url": "https://raw.githubusercontent.com/MeteoraAg/dlmm-sdk/da1ce975d018240c77516cfd4a3f050a94a8c20a/idls/dlmm.json",
+                "idl_repository_commit": "da1ce975d018240c77516cfd4a3f050a94a8c20a",
+                "idl_sha256": "d624b991bf19d224073e3348743c55ce4eabe7df347119c51ef8d50ba3202ed7",
+                "idl_program_version": "0.13.1",
+                "sdk_release": "1.9.16",
+                "account_discriminators": {
+                    "PositionV2": [117, 176, 212, 199, 245, 180, 133, 182],
+                    "BinArray": [92, 142, 92, 220, 5, 148, 70, 181],
+                    "LbPair": [33, 11, 49, 98, 181, 101, 177, 13],
+                },
+                "layout_facts": {
+                    "PositionV2_prefix_fields": [
+                        "lb_pair:pubkey", "owner:pubkey", "liquidity_shares:u128[70]",
+                        "reward_infos:UserRewardInfo[70]", "fee_infos:FeeInfo[70]",
+                        "lower_bin_id:i32", "upper_bin_id:i32", "last_updated_at:i64",
+                        "total_claimed_fee_x_amount:u64", "total_claimed_fee_y_amount:u64",
+                        "total_claimed_rewards:u64[2]", "operator:pubkey", "lock_release_point:u64",
+                    ],
+                    "PositionV2_dynamic_extension": "PositionBinData records beyond the inline 70 bins; docs allow positions up to 1400 bins",
+                    "legacy_Position_type_in_pinned_idl": False,
+                    "BinArray_fields": ["index:i64", "version:u8", "padding:u8[7]", "lb_pair:pubkey", "bins:Bin[70]"],
+                    "Bin_liquidity_supply_type": "u128",
+                    "documented_bin_array_versions": ["V0", "V1", "V2"],
+                    "lock_release_point_unit": "pool-dependent slot or timestamp; exact mapping must be tied to deployed program semantics",
+                },
+                "get_program_accounts_has_pagination_or_completeness_marker": False,
+                "deployed_program_version_verified": False,
+                "documented_position_fields": [
+                    "PositionV2.lb_pair", "PositionV2.owner", "PositionV2.liquidity_shares",
+                    "PositionV2.lock_release_point", "BinArray.bins[].liquidity_supply",
+                ],
+                "documented_pool_wide_positions_api": False,
+                "required_validation": [
+                    "attest the pinned IDL/layout to the exact deployed program version and support legacy Position plus dynamic PositionV2 records",
+                    "enumerate all positions, BinArrays, and bitmap-extension state with a source-level completeness marker or equivalent proof",
+                    "require exact equal finalized context slots and reconcile every per-bin position share with BinArray liquidity_supply",
+                    "resolve lock_release_point units/active state from deployed semantics and compute locked versus actually burned USD separately",
+                ],
+            },
+            "note": (
+                "Raydium مستنداً burnPercent را سهم قفل‌شده از راه Burn & Earn می‌داند، اما این فیلد در OpenAPI همان endpoint نیست؛ "
+                "پاسخ زمان/slot رکوردی ندارد، endpoint تا ۶۰ ثانیه cache می‌شود و مستند کلی API از stale بودن معمول ۱ تا ۵ دقیقه می‌گوید. "
+                "مبلغ مستقل lock و burn هم برنمی‌گردد. Raydium شناسهٔ برنامه و حساب IDL را منتشر کرده، ولی source عمومی ندارد؛ "
+                "IDL درون‌زنجیره‌ای از authority جدا از upgrade authority قابل‌تغییر است و به‌تنهایی layout bytecode فعلی را ثابت نمی‌کند. "
+                "مسیر پیشنهادی صفر بودن supply خام LP mint هم رد شد: در AMM v4 و CPMM اختیار mint دست PDA برنامه است و دستور Deposit می‌تواند LP جدید بسازد؛ "
+                "در CPMM مقدار داخلی lp_supply نیز با supply mint یکی نیست. بنابراین supply صفر فقط نبود واحد در همان slot را نشان می‌دهد، نه burn دائمی؛ "
+                "برای این نتیجه RPC نمونه لازم نبود و lp_burned_usd از این سیگنال صفر یا تأییدشده نمی‌شود. "
+                "برای Meteora، IDL پین‌شدهٔ SDK در commit ثابت، program ID و discriminator/ترتیب فیلدهای PositionV2/BinArray را می‌دهد، "
+                "اما نسخهٔ deployed را attest نمی‌کند؛ در همان IDL نوع legacy Position نیست و PositionV2 می‌تواند دادهٔ پویا فراتر از ۷۰ bin داشته باشد. "
+                "getProgramAccounts هم pagination یا marker کامل‌بودن ندارد؛ تراز shares با liquidity_supply یک consistency check است، نه گواهی مستقل source/layout/response. "
+                "واحد lock_release_point وابسته به pool است و mapping باید از semantics همان bytecode تأیید شود. پس هر سه فیلد LP همچنان UNKNOWN/HOLD هستند."
+            ),
+        }
+        unique_wallet_source_assessment = {
+            "status": "INSUFFICIENT_FAIL_CLOSED",
+            "geckoterminal": {
+                "endpoint": "GET pool trades",
+                "unpaginated_max_trades_in_24h": 300,
+                "pagination_entitlement": "Analyst+",
+                "actor_field": "tx_from_address",
+                "actor_field_semantics": "transaction_sender_not_verified_end_user_wallet",
+            },
+            "signature_indexer": {
+                "status": "BLOCKED_ON_HISTORY_COMPLETENESS_AND_ACTOR_DECODE",
+                "signature_page_max": 1000,
+                "pagination_cursor": "before",
+                "block_time_nullable": True,
+                "transaction_response_can_be_null": True,
+                "transaction_meta_can_be_null": True,
+                "inner_instructions_can_be_null": True,
+                "documented_history_completeness_guarantee": False,
+                "standard_completeness_or_truncation_marker": False,
+                "actual_dex_actor_decode_implemented": False,
+                "required_contract": [
+                    "an archival endpoint/source contract with complete finalized coverage of the exact 24-hour window and an explicit end/completeness marker",
+                    "non-null slot/time and transaction metadata for every signature, with no pagination or transaction-fetch gaps",
+                    "decode every supported DEX swap instruction/version and identify the actual trader authority, not fee payer/sender",
+                    "fail closed on gaps, nulls, unknown versions, or ambiguous actors",
+                ],
+            },
+            "note": (
+                "GeckoTerminal بدون cursor فقط تا ۳۰۰ معاملهٔ ۲۴ساعته را می‌دهد؛ cursor/per_page به Analyst+ نیاز دارد و "
+                "tx_from_address طبق schema فقط transaction sender است. RPC خام هم wallet trader را decode نمی‌کند؛ "
+                "getSignaturesForAddress صفحه‌های حداکثر ۱۰۰۰تایی با before دارد، ولی قرارداد استاندارد نه تضمین archive/کامل‌بودن تاریخچه می‌دهد و نه marker gap/truncation؛ "
+                "blockTime، getTransaction یا meta/innerInstructions نیز می‌توانند null باشند. تا وقتی منبع complete-window و decoder نسخه‌دار actor واقعی فراهم نشود، unique_wallets محاسبه نمی‌شود."
+            ),
+        }
+        wash_trade_source_assessment = {
+            "status": "HEURISTIC_INPUT_UNAVAILABLE_FAIL_CLOSED",
+            "proof_claimed": False,
+            "required_contract": [
+                "complete trade window with provenance and no pagination gaps",
+                "actual DEX-specific swap actor, not only transaction sender or fee payer",
+                "versioned and explicit repeat-ratio formula with documented heuristic limits",
+            ],
+            "note": (
+                "واش‌ترید با یک count یا تکرار transaction sender اثبات نمی‌شود. این فیلد فقط می‌تواند یک heuristic قابل‌بازتولید باشد؛ "
+                "تا وقتی دادهٔ کاملِ actor-level و فرمول ثابت و نسخه‌دار وجود ندارد، wash_trade_repeat_ratio برابر UNKNOWN/HOLD می‌ماند."
+            ),
+        }
+        return {
+            "ready_for_live_paper_entries": bool(
+                not blockers and fully_ready_candidates > 0 and paper_candidate_count > 0
+            ),
+            "status": "READY" if not blockers and fully_ready_candidates > 0 else "BLOCKED_ON_DATA",
+            "mode": "LIVE_MARKET_DATA_SIMULATED_PAPER_ONLY",
+            "real_trading_enabled": False,
+            "live_market_data": freshness,
+            "latest_scan": dict(latest_scan) if latest_scan is not None else None,
+            "critical_fields_required": required_fields,
+            "critical_field_coverage": field_coverage,
+            "fully_ready_candidates_in_latest_scan": fully_ready_candidates,
+            "paper_buy_candidates_in_latest_scan": paper_candidate_count,
+            "blockers": blockers,
+            "birdeye_holder": birdeye,
+            "solana_holder_rpc": solana_holder_rpc,
+            "top10_holder_source_assessment": top10_holder_source_assessment,
+            "rugcheck_holder_source_assessment": rugcheck_holder_source_assessment,
+            "lp_lock_source_assessment": lp_lock_source_assessment,
+            "unique_wallet_source_assessment": unique_wallet_source_assessment,
+            "wash_trade_source_assessment": wash_trade_source_assessment,
+            "paper_simulation": {
+                "enabled": bool(self.config.live_paper.enabled),
+                "quote_enabled": bool(self.config.quote.enabled),
+                "requires_live_quotes": bool(self.config.live_paper.require_order_quotes),
+                "fee_bps_assumption": float(self.config.paper.taker_fee_bps),
+                "slippage_bps_assumption": float(self.config.paper.slippage_bps),
+                "fee_slippage_calibrated_to_real_fills": False,
+                "network_cost_usd_included": False,
+                "ledger_reconciliation": reconciliation,
+            },
+            "note": (
+                "Readiness reads only local SQLite state and configuration; it performs no provider/RPC calls. "
+                "Missing critical inputs remain UNKNOWN/HOLD; no risk gate is relaxed."
+            ),
+        }
+
     def provider_data_label(self) -> str:
         return "SYNTHETIC_FIXTURE" if self.provider.synthetic else "LIVE_PROVIDER_DATA"
 

@@ -19,6 +19,85 @@ def test_demo_defaults_are_labelled_unvalidated():
     assert cfg.llm.enabled is False
 
 
+def test_solana_holder_rpc_is_off_by_default_and_requires_shared_explicit_endpoint():
+    cfg = load_config(environ={"MEMESCOPE_ENV": "test"})
+    assert cfg.mint_authority_rpc.enabled is False
+    assert cfg.mint_authority_rpc.holder_concentration_enabled is False
+    assert cfg.mint_authority_rpc.holder_max_mints_per_scan == 12
+
+    with pytest.raises(ValidationError, match="requires enabled mint_authority_rpc"):
+        load_config(environ={
+            "MEMESCOPE_ENV": "test",
+            "MEMESCOPE_SOLANA_HOLDER_RPC_ENABLED": "true",
+        })
+
+    enabled = load_config(environ={
+        "MEMESCOPE_ENV": "test",
+        "MEMESCOPE_MINT_AUTHORITY_RPC_ENABLED": "true",
+        "MEMESCOPE_MINT_AUTHORITY_RPC_URL": "https://rpc.example.invalid",
+        "MEMESCOPE_SOLANA_HOLDER_RPC_ENABLED": "true",
+        "MEMESCOPE_SOLANA_HOLDER_RPC_MAX_MINTS_PER_SCAN": "8",
+    })
+    assert enabled.mint_authority_rpc.holder_concentration_enabled is True
+    assert enabled.mint_authority_rpc.holder_max_mints_per_scan == 8
+
+
+def test_birdeye_holder_is_off_by_default_and_requires_bounded_explicit_env_config():
+    cfg = load_config(environ={"MEMESCOPE_ENV": "test"})
+    assert cfg.birdeye_holder.enabled is False
+    assert cfg.birdeye_holder.max_requests_per_scan == 0
+    assert cfg.birdeye_holder.monthly_compute_unit_budget == 0
+    assert cfg.birdeye_holder.api_key is None
+
+    with pytest.raises(ValidationError, match="requires MEMESCOPE_BIRDEYE_HOLDER_API_KEY"):
+        load_config(environ={
+            "MEMESCOPE_ENV": "test",
+            "MEMESCOPE_BIRDEYE_HOLDER_ENABLED": "true",
+            "MEMESCOPE_BIRDEYE_HOLDER_MAX_REQUESTS_PER_SCAN": "1",
+            "MEMESCOPE_BIRDEYE_HOLDER_MONTHLY_COMPUTE_UNIT_BUDGET": "30000",
+        })
+
+    live_cfg = load_config(environ={
+        "MEMESCOPE_ENV": "test",
+        "MEMESCOPE_BIRDEYE_HOLDER_ENABLED": "true",
+        "MEMESCOPE_BIRDEYE_HOLDER_MAX_REQUESTS_PER_SCAN": "1",
+        "MEMESCOPE_BIRDEYE_HOLDER_MONTHLY_COMPUTE_UNIT_BUDGET": "30000",
+        "MEMESCOPE_BIRDEYE_HOLDER_API_KEY": "unit-test-secret",
+    })
+    assert live_cfg.birdeye_holder.enabled is True
+    assert live_cfg.birdeye_holder.api_key.get_secret_value() == "unit-test-secret"
+    assert "unit-test-secret" not in repr(live_cfg)
+    assert "unit-test-secret" not in str(live_cfg.model_dump())
+
+
+def test_birdeye_holder_rejects_unbounded_or_partial_enablement():
+    for env in (
+        {"MEMESCOPE_ENV": "test", "MEMESCOPE_BIRDEYE_HOLDER_ENABLED": "true",
+         "MEMESCOPE_BIRDEYE_HOLDER_API_KEY": "k", "MEMESCOPE_BIRDEYE_HOLDER_MAX_REQUESTS_PER_SCAN": "0",
+         "MEMESCOPE_BIRDEYE_HOLDER_MONTHLY_COMPUTE_UNIT_BUDGET": "30"},
+        {"MEMESCOPE_ENV": "test", "MEMESCOPE_BIRDEYE_HOLDER_ENABLED": "true",
+         "MEMESCOPE_BIRDEYE_HOLDER_API_KEY": "k", "MEMESCOPE_BIRDEYE_HOLDER_MAX_REQUESTS_PER_SCAN": "1",
+         "MEMESCOPE_BIRDEYE_HOLDER_MONTHLY_COMPUTE_UNIT_BUDGET": "29"},
+        {"MEMESCOPE_ENV": "test", "MEMESCOPE_BIRDEYE_HOLDER_ENABLED": "true",
+         "MEMESCOPE_BIRDEYE_HOLDER_API_KEY": "k", "MEMESCOPE_BIRDEYE_HOLDER_MAX_REQUESTS_PER_SCAN": "1",
+         "MEMESCOPE_BIRDEYE_HOLDER_MONTHLY_COMPUTE_UNIT_BUDGET": "30001"},
+    ):
+        with pytest.raises(ValidationError):
+            load_config(environ=env)
+
+
+def test_birdeye_api_key_is_rejected_from_yaml(tmp_path):
+    import yaml
+
+    raw = raw_config()
+    raw["birdeye_holder"]["api_key"] = "not-a-real-key"
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="environment, not YAML") as exc:
+        load_config(path=path, environ={"MEMESCOPE_ENV": "test"})
+    assert "not-a-real-key" not in str(exc.value)
+
+
 def test_weights_must_sum_to_100():
     raw = raw_config()
     raw["scoring"]["weights"]["authorities"] += 1

@@ -183,6 +183,10 @@ def create_app(config: Config | None = None, *, start_background: bool | None = 
     def api_dashboard(request: Request) -> dict:
         return services(request).dashboard()
 
+    @app.get("/api/readiness")
+    def api_readiness(request: Request) -> dict:
+        return services(request).product_readiness()
+
     @app.get("/api/tokens")
     def api_tokens(request: Request, limit: int = 200) -> dict:
         svc = services(request)

@@ -50,7 +50,9 @@ exchange account, swap router, custody provider, or private key.
 
 - Python 3.12+
 - No network access is needed for tests or for the default demo mode.
-- No credentials or API keys are needed. The GeckoTerminal adapter is keyless and sends no auth headers.
+- The default demo and GeckoTerminal adapters need no credentials. Optional Birdeye holder enrichment
+  requires an API key supplied only through the environment; this account's endpoint entitlement stays
+  unverified until an authorized request returns successfully.
 
 ## Setup
 
@@ -91,14 +93,15 @@ This performs exactly **one** public GET to
 with no API key and no auth headers, no pagination loop, no retry loop, no OHLCV call and no pending-pool
 refresh in smoke mode — including when an injected GeckoTerminal provider has retries or OHLCV enabled in
 its normal configuration. It validates the persisted observation through the existing scanner path and
-enforces the 12-pool evaluation cap before any optional mint-authority RPC lookup, so at most 12
-`getAccountInfo` lookups occur when that RPC is explicitly enabled with a URL, and zero when it is not
-(deferred/overflow pools never trigger RPC). It prints a compact JSON summary using the real database
+enforces the 12-pool evaluation cap before optional Solana RPC lookups: at most 12 `getAccountInfo` calls,
+plus at most 24 holder calls when the separate holder opt-in is enabled (one `getTokenSupply` and one
+`getProgramAccounts` for each of at most 12 distinct mints). Disabled features make zero calls;
+deferred/overflow pools never trigger RPC. It prints a compact JSON summary using the real database
 schema: provider/chain/timestamps, reported/returned counts, per-pool status (evaluated, queued/deferred,
 or excluded), score and threshold, risk label/reason codes, missing critical fields, queue/defer or
 exclusion reason, associated provider errors, raw-response status/hash summary, evaluation/queued/excluded
-counts, separate `market_page_requests` and `authority_lookup_requests` counts, paper order and paper
-position counts, reconciliation state, request budget, and the coverage limitation (`latest pools returned
+counts, separate market, authority, and holder-RPC request counts, paper order and paper
+position counts, reconciliation status, request budget, and the coverage limitation (`latest pools returned
 by provider`, first page only, up to 20 pools, recent 48h window; not complete Solana coverage).
 
 - Default audit DB: `data/memescope-smoke.db` (separate from forward paper data; pass `--db PATH` to use
@@ -138,9 +141,15 @@ disabled, rate-limited, times out, malformed, mismatched, or decimals are unknow
 `BLOCKED` / unfilled (`fill_result=UNFILLED`, `quote_status=UNKNOWN`) and no cash,
 position, trade, or ledger change occurs. Existing exit rules only are used (`STOP_LOSS`,
 `RISK_DETERIORATION`, `TAKE_PROFIT`, `QUOTE_UNAVAILABLE`); an unavailable exit quote produces a blocked
-UNFILLED sell row with the position left open. The configured fee/slippage/partial-fill model is applied
-on top of the quote, and the quote is never mapped into the risk engine's
-`estimated_price_impact_pct` (that critical field stays absent/UNKNOWN under live provider data).
+UNFILLED sell row with the position left open. Quote `feeBps`, when present, is treated as embedded fee
+evidence; otherwise the configured fee assumption is used, so the same quote fee is not deducted twice.
+Configurable slippage and partial-fill settings remain assumptions, not values calibrated against actual fills.
+For risk, a live Jupiter quote can supply `estimated_price_impact_pct` only when that is the **sole** missing
+critical field; it uses a fixed $1,000 USDC quote, stores the signed provider impact, and floors favorable
+negative values to 0% for adverse-risk scoring. This is a quote, not an executed fill, and cannot fill other
+missing risk inputs. If disabled, unavailable, stale, or malformed, impact stays UNKNOWN/HOLD. Network, rent,
+and priority fees are not converted to USD or included in all-in PnL; fee-mint/settlement details and actual
+fill reconciliation remain limitations.
 
 **Optional keyless quote source (`quote`, disabled by default).** Documented contract checked before
 implementation: `https://developers.jup.ag/docs/swap` and
@@ -201,6 +210,8 @@ queue rotation, oversized-page overflow queueing, bounded queue-limit exclusions
 the documented pool-by-address endpoint, failed/stale refresh fail-closed paper rules, snapshot-version
 history and replay isolation, single-GET smoke behavior with pre-populated deferred queues, per-pool smoke
 reports, LP amount fail-closed rules, SPL mint account parsing and read-only RPC authority evidence,
+holder RPC exact finalized-slot equality, raw-supply reconciliation, owner grouping, duplicate handling,
+zero/frozen balances, Token-2022 extension rejection, timeout/RPC errors, and scanner integration,
 smoke and normal-scanner RPC lookup capping (at most 12 selected evaluations, zero when disabled, none for
 deferred/overflow pools), fixed-label RPC credential redaction across snapshots/rows/logs/exceptions,
 JSON-RPC envelope/account validation, and global request-budget coverage across new_pools + pending
@@ -387,13 +398,165 @@ Implemented adapter behavior (no API key, no sign-up, read-only GET only):
   (`INVALID_OR_MISSING_LIQUIDITY`); liquidity is never inferred from price, volume, or market cap, and
   `market_cap_usd` is not claimed or mapped when null. Base/quote token identities come from the documented
   `include=base_token,quote_token` data. Everything else is missing.
-- **Fail-closed consequence:** GeckoTerminal `new_pools` does not provide verifiable LP lock/burn,
-  top-10 holder concentration, unique-wallet counts, wash-trade repeat ratios, or estimated $1k price
-  impact. Those critical fields stay absent, so the deterministic risk engine marks real GeckoTerminal
-  pools `HOLD_INSUFFICIENT_DATA` and opens no forward paper trade unless additional verified evidence is
-  wired. Unavailable holder concentration, LP lock/burn, wash ratio, mint/freeze authority, and price-impact
-  evidence stay UNKNOWN/HOLD; market aggregates (including `unique_traders_h24`, volume, or price) are
-  never substituted for them. That is intentional: no critical value is guessed.
+- **Fail-closed consequence:** GeckoTerminal does not provide verifiable LP lock/burn, top-10 holder
+  concentration, unique-wallet counts, or wallet-level wash-repeat evidence. Missing critical fields remain
+  UNKNOWN/HOLD; optional enrichment does not relax any risk gate. `unique_traders_h24`, volume, and price are
+  never substituted for wallet identity, wash evidence, or LP proof.
+- **Optional Birdeye wallet-mode holder concentration (off by default):** the adapter makes one read-only
+  `GET /defi/v3/token/holder` with `mode=wallet`, `limit=10`, `offset=0`, and scaled amounts. It accepts only a
+  finite 0–100 `top10_hold_percent`/`top10HoldPercent`, records field provenance and the response hash, never
+  persists the raw body or API key, and does not retry. Failures/missing values stay UNKNOWN. Holder balances
+  do not provide `unique_wallets`, prove trade activity or wash trading, or establish DEX/pool-specific LP
+  lock. Top-1 concentration is not inferred from the top-10 aggregate. Smoke mode skips this optional request.
+- Public Birdeye documentation lists Standard at $0 with 30,000 CU/month and 1 request/second, and this
+  endpoint at 30 CU/request. The endpoint-access matrix marks Holder available on Standard, while a separate
+  rate-limit guide says Standard is restricted to three endpoints without naming them. These public docs do not
+  confirm this account's entitlement. No key is configured here and no request has been made, so entitlement is
+  **UNVERIFIED** until a successful authorized response; an HTTP 403 or any other failure leaves the field
+  missing. The local adapter caps use at **1 request per scan**, **1 request/second**, and a configured monthly
+  budget no greater than 30,000 CU; 30 CU is reserved before each attempt, including failed attempts. No API
+  call or credit is consumed unless this option is explicitly enabled with a key. Sources: [Holder endpoint
+  reference](https://data.birdeye.so/docs/data-api/holder/get-defi-v3-token-holder), [package access
+  matrix](https://data.birdeye.so/docs/guides/data-accessibility-by-packages), [pricing](https://data.birdeye.so/docs/guides/payment/pricing), and [rate-limit guide](https://data.birdeye.so/docs/guides/api-access/rate-limiting).
+
+- **No-key Solana RPC holder concentration is implemented as strict, opt-in evidence:** the standard
+  [`getProgramAccounts` contract](https://solana.com/developers/docs/rpc/http/getprogramaccounts) returns
+  matching accounts with a context slot, but has no documented cursor/offset/limit pagination or portable
+  completeness/truncation marker. [`getTokenSupply`](https://solana.com/developers/docs/rpc/http/gettokensupply)
+  returns a separate context slot; the client requires exact equality between both finalized response slots.
+  `minContextSlot` is only a lower bound, so any later/different slot is rejected. The client also requires the
+  exact sum of all unique returned raw account balances to equal raw mint supply at that same slot. Under an
+  honest RPC and the explicitly supported balance semantics, omitting a positive account makes the sum fail;
+  omitted zero-balance accounts cannot change the top-10 result. This is an auditable consistency check, not
+  independent proof against a malicious or incorrect RPC. The classic SPL `dataSize=165` filter is not used,
+  so larger Token-2022 accounts are not excluded by size; unsupported or ambiguous extensions fail closed.
+  Mismatched slots, malformed/capped responses, supply mismatch, or RPC errors leave the field UNKNOWN/HOLD.
+  Solana describes public RPC endpoints as shared, rate-limited, and not intended for production
+  ([RPC overview](https://solana.com/developers/docs/rpc)).
+
+- **RugCheck's public full-token report was checked but is not a verified `top10_holder_pct` source:** the
+  official [RugCheck API page](https://rugcheck.xyz/api) and its [Swagger contract](https://api.rugcheck.xyz/swagger/index.html)
+  expose `GET /v1/tokens/{mint}/report`. RugCheck's [token-report docs](https://fluxrpc.com/docs/rugcheck/getTokenReport)
+  and [largest-accounts guide](https://fluxrpc.com/docs/guides/get-token-largest-accounts?from=rugcheck) describe
+  `topHolders` as the 20 largest token accounts, similar to Solana `getTokenLargestAccounts`, with each account's
+  `owner` and supply percentage. This is not a complete ranked wallet list: one owner may control multiple token
+  accounts, and ranking only 20 accounts cannot prove the top 10 wallets. The docs do not specify whether pool,
+  authority, treasury, or other `knownAccounts` are excluded from the percentage; `knownAccounts` is described
+  separately and is not a documented exclusion rule. The docs also say pools under $1,000 liquidity are excluded
+  from analysis, without specifying whether their token accounts are excluded from `topHolders`. Free reports can
+  be cached for up to 10 minutes; forcing refresh is paid-only, and the response has no documented report snapshot
+  slot or generation timestamp. A single public read-only request for Wrapped SOL on 2026-12-29 returned HTTP 200
+  but `topHolders: null`, `token.supply: 0`, and `totalHolders: 0`; `detectedAt` was 2026-04-15 and is not documented
+  as a report timestamp. Missing/null data therefore remains UNKNOWN/HOLD. No RugCheck adapter was added.
+  Available alternatives are the strict opt-in Solana RPC reconciliation described below, the optional Birdeye
+  wallet-mode adapter after an authorized key and successful entitlement check, or an indexed source that
+  documents complete wallet ranking, snapshot/freshness, and account inclusion/exclusion semantics. No Birdeye
+  access was assumed or enabled.
+
+**Optional Birdeye setup:** enable this adapter only after supplying an authorized key and confirming account access:
+
+```dotenv
+MEMESCOPE_BIRDEYE_HOLDER_ENABLED=true
+MEMESCOPE_BIRDEYE_HOLDER_MAX_REQUESTS_PER_SCAN=1
+MEMESCOPE_BIRDEYE_HOLDER_MONTHLY_COMPUTE_UNIT_BUDGET=30000
+MEMESCOPE_BIRDEYE_HOLDER_API_KEY=<key in local environment only>
+```
+
+`GET /api/readiness` reports local snapshot coverage, critical blockers, simulated-paper status, key presence
+(never its value), CU usage, holder-entitlement status, and the fail-closed exact-slot Solana RPC/RugCheck
+holder assessments; it reads only local configuration/SQLite and makes no provider or RPC calls. The Persian
+dashboard displays the same blockers and explains when the RPC path is disabled or why evidence was rejected.
+LP proof remains pool/DEX-specific,
+  `unique_wallets` needs wallet-level evidence, and any wash-repeat ratio remains heuristic rather than proof.
+
+#### LP lock and wallet-level trade evidence: current source limits
+
+Raydium's official [Burn & Earn guide](https://docs.raydium.io/user-flows/burn-and-earn) says CPMM and full-range
+CLMM liquidity can be permanently locked; AMM v4 is unsupported. It describes `burnPercent` as the pool share
+locked through Burn & Earn. However, the official [pool-info endpoint schema](https://docs.raydium.io/api-reference/api-v3-endpoints/pools/get-pool-info-by-ids)
+does not declare that field, the endpoint is cached for 60 seconds, the API overview says responses are typically
+1–5 minutes stale, and no per-record finalized slot/as-of field or separate locked/burned USD amounts are
+documented. A single read-only request to one previously observed LaunchLab pool returned `success: true` with
+`data: [null]`; that is only an inconclusive result for that pool ID, not a claim that the endpoint is generally
+unavailable. `burnPercent` alone is not accepted as the three current risk inputs (`lp_lock_verifiable`,
+`lp_locked_usd`, `lp_burned_usd`).
+
+There may be a narrower on-chain Raydium route: official docs identify Burn & Earn / LP Lock program
+`LockrWmn6K5twhz3y9w1dQERbmgSaRkfnTeTKbpofwE` and legacy Anchor IDL account
+`HzLkUWn57cdtyQNQLJpyu2EPF8qQAiGt4iuiEo1XnEFK`; they also say the program source is not public. The current
+[archived IDL index](https://docs.raydium.io/reference/idl/index) lists CPMM, CLMM, and LaunchLab, not Lock.
+Raydium documents that the Lock IDL authority is separate from the program upgrade authority: an on-chain IDL
+can change without redeploying the program or lag a redeploy. So even a fetched IDL is not proof of the current
+deployed bytecode layout. No Lock RPC account was fetched here; a parser would need a pinned layout tied to the
+exact deployed version, all matching lock/burn accounts at one finalized slot, and separate semantics for escrowed
+locked LP versus actually burned LP and their USD values.
+
+The tempting shortcut “pool-bound LP mint has exactly zero raw supply, therefore LP is permanently burned” was
+checked and rejected. Zero supply proves only that no LP units are outstanding at that observation; it does not
+prove that the program cannot issue LP again. In the official, pinned Raydium AMM v4 source at commit
+[`4287e6fc88afa10554db0e1bfe61704a131b0f10`](https://github.com/raydium-io/raydium-amm/tree/4287e6fc88afa10554db0e1bfe61704a131b0f10),
+`AmmInfo.lp_mint` binds the mint and the AMM authority PDA controls it; the `Deposit` processor mints LP under
+that PDA. The pinned CPMM source at
+[`4de13496fb3d80a69265cc9765f497f13a877908`](https://github.com/raydium-io/raydium-cp-swap/tree/4de13496fb3d80a69265cc9765f497f13a877908)
+binds `PoolState.lp_mint` and calls `token_mint_to` on deposit using the shared CPMM authority PDA. The official
+[CPMM account guide](https://docs.raydium.io/products/cpmm/accounts) also distinguishes `PoolState.lp_supply`
+from mint supply: its internal value includes 100 base units that are not minted. The
+[Raydium program-address page](https://docs.raydium.io/reference/program-addresses) identifies both program IDs;
+the pinned source commits do not by themselves attest the exact deployed bytecode/version.
+
+For the standard SPL mint, only the mint authority can issue new units; setting the authority to `None` makes
+the supply fixed ([Solana minting docs](https://solana.com/docs/tokens/basics/mint-tokens), pinned
+[Token Program v9.0.0 processor](https://github.com/solana-program/token/blob/program%40v9.0.0/program/src/processor.rs)).
+The Raydium AMM v4/CPMM source-level PDA mint path is enough to reject zero raw supply as an irrevocable-burn
+proof for those classes. A CLMM full-range position is an NFT-backed position, so LP-mint supply is not its
+position proof. No public RPC sample was necessary; a sample would show a state at one slot, not remove the
+documented re-issuance path. Readiness now exposes this rejected invariant, pinned source commits, class scope,
+and the remaining acceptance contract. No adapter was added, and `lp_lock_verifiable`, `lp_locked_usd`, and
+`lp_burned_usd` remain UNKNOWN/HOLD.
+
+Meteora's official [PositionV2 account docs](https://docs.meteora.ag/developer-guides/dlmm/program/accounts)
+and [dynamic-position guide](https://docs.meteora.ag/core-products/dlmm/dynamic-positions) describe pool/owner,
+per-bin liquidity shares, `lock_release_point`, and `BinArray` per-bin `liquidity_supply`. The pinned official SDK
+IDL at commit [`da1ce975d018240c77516cfd4a3f050a94a8c20a`](https://github.com/MeteoraAg/dlmm-sdk/tree/da1ce975d018240c77516cfd4a3f050a94a8c20a)
+identifies program `LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo`, program version `0.13.1` (SDK release `1.9.16`),
+and has SHA-256 `d624b991bf19d224073e3348743c55ce4eabe7df347119c51ef8d50ba3202ed7`. Its account discriminators are
+PositionV2 `[117,176,212,199,245,180,133,182]` and BinArray `[92,142,92,220,5,148,70,181]`. PositionV2 begins
+with `lb_pair`, `owner`, `liquidity_shares:u128[70]`, inline reward/fee data, bin bounds, and
+`lock_release_point:u64`; BinArray is `index:i64`, `version:u8`, padding, `lb_pair`, then 70 bins whose
+`liquidity_supply` is `u128`. This pins the SDK IDL, not the deployed program version. The same IDL has no legacy
+`Position` type even though the docs describe that legacy account, and PositionV2 can append dynamic per-bin
+records beyond 70 bins (docs allow up to 1,400); BinArray versions V0/V1/V2 are documented. The position PnL API
+is paginated for a specific user and does not provide a pool-wide account list or finalized slot.
+
+A direct Meteora RPC adapter is therefore not accepted yet. Standard Solana `getProgramAccounts` has a context
+option but no cursor pagination or portable completeness/truncation marker. Requiring exactly equal finalized
+slots and reconciling every per-bin position share to `BinArray.liquidity_supply` would detect many omissions, but
+it does not by itself attest the deployed layout/version or prove the RPC returned every supported legacy and
+dynamic position. The docs say `lock_release_point` uses a slot or timestamp depending on the pool; that mapping
+must be verified against the deployed program. The calculation must then separately establish active locked
+liquidity and actually burned liquidity in USD. Until those contracts are available, any missing account,
+unsupported layout/version, mismatch, or ambiguous lock state remains UNKNOWN/HOLD.
+
+For wallet activity, the official [GeckoTerminal trades endpoint](https://docs.coingecko.com/reference/pool-trades-contract-address)
+returns at most the last 300 trades in 24 hours when cursor/lookback parameters are unavailable; `cursor`,
+`per_page`, and `trading_period` require Analyst plan or above according to the [changelog](https://docs.coingecko.com/changelog).
+Its `tx_from_address` schema means transaction sender, not necessarily the trader. Public Solana
+[`getSignaturesForAddress`](https://solana.com/docs/rpc/http/getsignaturesforaddress) supports `before` pagination
+up to 1,000 signatures per page, but the standard method documents no archival-history completeness guarantee
+or gap/truncation marker. `blockTime` may be null; [`getTransaction`](https://solana.com/docs/rpc/http/gettransaction)
+can return null, and its `meta` and inner instructions can also be unavailable. Reaching an empty page cannot
+distinguish a truly complete pool history from a node/provider that lacks older ledger data. A future narrow
+adapter needs an endpoint contract guaranteeing complete finalized coverage of the exact 24-hour window, plus
+DEX-version-specific instruction/account decoding for the real trader authority; a fee payer or transaction sender
+is not a substitute. It must fail closed on null timestamps/transactions/meta, unknown versions, ambiguous actors,
+or any coverage gap.
+
+Even complete actor-level trades do not prove wash trading. `wash_trade_repeat_ratio` must remain a versioned,
+explicit heuristic with a fixed time window and formula, built only from complete actor-level trades and retained
+provenance. Until then, both `unique_wallets` and `wash_trade_repeat_ratio` stay UNKNOWN/HOLD. No LP or trade
+adapter was added and no risk threshold or gate was changed; readiness and the dashboard now expose these exact
+source assessments.
+
 - **Optional SPL mint/freeze authority evidence:** `memescope/solana_mint.py` contains a pure-Python SPL
   mint account parser and a replaceable read-only `getAccountInfo` source. The guarded config namespace is
   `mint_authority_rpc` (environment overrides `MEMESCOPE_MINT_AUTHORITY_RPC_ENABLED`,
@@ -413,6 +576,27 @@ Implemented adapter behavior (no API key, no sign-up, read-only GET only):
   authority calls. Fresh snapshots, pending-pool refreshes and stale fallback snapshots receive authority
   fields with source/hash/slot provenance; RPC errors, malformed accounts or unverified data leave
   authorities UNVERIFIED/MISSING and fail closed.
+
+- **Optional exact-slot holder concentration (no API key):** this path is separately disabled by default and
+  reuses the same explicit `mint_authority_rpc.url`; there is no implicit public endpoint. Enable
+  `MEMESCOPE_MINT_AUTHORITY_RPC_ENABLED=true`, provide the explicit HTTPS URL, then set
+  `MEMESCOPE_SOLANA_HOLDER_RPC_ENABLED=true`. It is capped at 12 distinct mints per scan. For each mint it
+  reads raw supply using `getTokenSupply` with `commitment=finalized`, then enumerates token-program accounts
+  with `getProgramAccounts`, the mint memcmp filter, context, and `minContextSlot` set to the supply slot.
+  Because `minContextSlot` is only a lower bound, the client accepts only when both response context slots
+  are present and exactly equal. It validates all account keys, token-program owner, mint, base layout, state,
+  raw amount and extension layout; deduplicates identical pubkeys (conflicting duplicates reject); groups
+  positive raw amounts by token-account owner authority; and requires the sum of every unique raw amount to
+  equal the same-slot raw mint supply exactly. Zero accounts do not affect ranking; frozen positive accounts
+  remain included. Pool, treasury, authority and PDA owners are never excluded, and owner authority is not
+  claimed to be a unique human or wallet identity. Wrapped-SOL Native Mint is rejected.
+
+  Token-2022 support is intentionally narrow: mint `MetadataPointer`/`TokenMetadata` and token-account
+  `ImmutableOwner` are the only accepted extensions. Unknown extensions, transfer-fee/withheld balances,
+  confidential balances and all other extensions remain UNKNOWN/HOLD. Different slots, incomplete or
+  malformed lists, supply mismatch, timeout and RPC errors never produce a percentage. The reconciliation
+  is client-side evidence subject to the configured RPC's honesty/correctness, not independent proof against
+  a malicious RPC. Automated tests use fixtures and `httpx.MockTransport`; no live RPC test is run.
 - **Attribution:** optional live mode displays `Powered by CoinGecko` in the UI footer; README and raw
   provenance link `https://docs.coingecko.com/docs/keyless-public-api`.
 

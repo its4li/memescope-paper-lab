@@ -12,14 +12,26 @@ from typing import Any
 
 from memescope.config import Config
 from memescope.db import Database, json_dumps, json_loads
-from memescope.models import RiskDecision, TokenSnapshot, ensure_utc, parse_iso, to_iso
+from memescope.models import FieldValue, RiskDecision, TokenSnapshot, ensure_utc, parse_iso, to_iso
 from memescope.paper import PaperEngine
+from memescope.providers.birdeye_holder import (
+    BIRDEYE_HOLDER_COST_CU,
+    BIRDEYE_HOLDER_LABEL,
+    BIRDEYE_HOLDER_MAX_RPS,
+    BirdeyeHolderReadOnlyProvider,
+)
 from memescope.providers.base import MarketDataProvider, ProviderBatch, ProviderError
 from memescope.risk import RiskEngine
 from memescope.solana_mint import (
     SolanaRpcGetAccountInfoSource,
     apply_mint_account_evidence,
     fetch_mint_account_info,
+    parse_spl_mint_account,
+)
+from memescope.solana_holders import (
+    HolderConcentrationFetch,
+    SolanaRpcHolderConcentrationSource,
+    apply_holder_concentration_evidence,
 )
 
 logger = logging.getLogger("memescope.scanner")
@@ -87,6 +99,8 @@ class Scanner:
         mint_source: Any | None = None,
         smoke_mode: bool = False,
         quote_source: Any | None = None,
+        holder_source: Any | None = None,
+        solana_holder_source: Any | None = None,
     ):
         self.db = db
         self.config = config
@@ -96,6 +110,13 @@ class Scanner:
         if quote_source is not None:
             self.paper.set_quote_source(quote_source, require_live_quotes=True)
         self.smoke_mode = bool(smoke_mode)
+        holder_config = config.birdeye_holder
+        if not holder_config.enabled:
+            self.holder_source = None
+        elif holder_source is not None:
+            self.holder_source = holder_source
+        else:
+            self.holder_source = BirdeyeHolderReadOnlyProvider(holder_config.api_key)
         chosen_source = mint_account_source if mint_account_source is not None else mint_source
         rpc_config = config.mint_authority_rpc
         rpc_explicitly_configured = bool(rpc_config.enabled and rpc_config.url)
@@ -105,6 +126,20 @@ class Scanner:
             self.mint_account_source = chosen_source
         else:
             self.mint_account_source = SolanaRpcGetAccountInfoSource(
+                rpc_config.url,
+                timeout_seconds=rpc_config.timeout_seconds,
+            )
+        holder_rpc_explicitly_configured = bool(
+            rpc_config.enabled
+            and rpc_config.url
+            and rpc_config.holder_concentration_enabled
+        )
+        if not holder_rpc_explicitly_configured:
+            self.solana_holder_source = None
+        elif solana_holder_source is not None:
+            self.solana_holder_source = solana_holder_source
+        else:
+            self.solana_holder_source = SolanaRpcHolderConcentrationSource(
                 rpc_config.url,
                 timeout_seconds=rpc_config.timeout_seconds,
             )
@@ -156,7 +191,7 @@ class Scanner:
             provider_limit = self.config.dexscreener.max_requests_per_minute
         return min(int(self.config.app.max_requests_per_minute), int(provider_limit))
 
-    def _reserve_requests(self, now: datetime) -> int:
+    def _reserve_requests(self, now: datetime) -> list[int]:
         if self.provider.synthetic:
             reserve = 1
         else:
@@ -168,8 +203,12 @@ class Scanner:
         window_start = now - timedelta(seconds=60)
         with self.db.transaction(immediate=True) as conn:
             conn.execute(
-                "DELETE FROM provider_requests WHERE requested_at < ?",
-                (to_iso(now - timedelta(minutes=10)),),
+                "DELETE FROM provider_requests WHERE provider != ? AND requested_at < ?",
+                (BIRDEYE_HOLDER_LABEL, to_iso(now - timedelta(minutes=10))),
+            )
+            conn.execute(
+                "DELETE FROM provider_requests WHERE provider = ? AND requested_at < ?",
+                (BIRDEYE_HOLDER_LABEL, to_iso(now - timedelta(days=45))),
             )
             row = conn.execute(
                 "SELECT COUNT(*) AS c FROM provider_requests WHERE provider = ? AND requested_at > ?",
@@ -180,12 +219,14 @@ class Scanner:
                 raise RateLimitExceeded(
                     f"Provider rate limit reached: used={used}, reserve={reserve}, limit={limit}/minute"
                 )
+            reservation_ids: list[int] = []
             for _ in range(reserve):
-                conn.execute(
+                cursor = conn.execute(
                     "INSERT INTO provider_requests(provider, requested_at) VALUES (?, ?)",
                     (self.provider.name, to_iso(now)),
                 )
-        return reserve
+                reservation_ids.append(int(cursor.lastrowid))
+        return reservation_ids
 
     def _available_request_slots(self, now: datetime) -> int:
         window_start = now - timedelta(seconds=60)
@@ -196,15 +237,19 @@ class Scanner:
         used = int(row["c"]) if row else 0
         return max(0, self._request_limit() - used)
 
-    def _reserve_refresh_requests(self, now: datetime, requested: int) -> int:
+    def _reserve_refresh_requests(self, now: datetime, requested: int) -> list[int]:
         if requested <= 0:
-            return 0
+            return []
         limit = self._request_limit()
         window_start = now - timedelta(seconds=60)
         with self.db.transaction(immediate=True) as conn:
             conn.execute(
-                "DELETE FROM provider_requests WHERE requested_at < ?",
-                (to_iso(now - timedelta(minutes=10)),),
+                "DELETE FROM provider_requests WHERE provider != ? AND requested_at < ?",
+                (BIRDEYE_HOLDER_LABEL, to_iso(now - timedelta(minutes=10))),
+            )
+            conn.execute(
+                "DELETE FROM provider_requests WHERE provider = ? AND requested_at < ?",
+                (BIRDEYE_HOLDER_LABEL, to_iso(now - timedelta(days=45))),
             )
             row = conn.execute(
                 "SELECT COUNT(*) AS c FROM provider_requests WHERE provider = ? AND requested_at > ?",
@@ -212,12 +257,43 @@ class Scanner:
             ).fetchone()
             used = int(row["c"]) if row else 0
             granted = min(int(requested), max(0, limit - used))
+            reservation_ids: list[int] = []
             for _ in range(granted):
-                conn.execute(
+                cursor = conn.execute(
                     "INSERT INTO provider_requests(provider, requested_at) VALUES (?, ?)",
                     (self.provider.name, to_iso(now)),
                 )
-            return granted
+                reservation_ids.append(int(cursor.lastrowid))
+            return reservation_ids
+
+    def _finalize_request_reservations(
+        self,
+        reservation_ids: list[int],
+        requests_used: Any,
+        now: datetime,
+    ) -> None:
+        """Replace only this call's conservative reservations with known usage."""
+        if type(requests_used) is not int or requests_used < 0:
+            return
+        reserved = len(reservation_ids)
+        if requests_used < reserved:
+            unused_ids = reservation_ids[requests_used:]
+            if not unused_ids:
+                return
+            placeholders = ", ".join("?" for _ in unused_ids)
+            with self.db.transaction(immediate=True) as conn:
+                conn.execute(
+                    f"DELETE FROM provider_requests WHERE provider = ? AND id IN ({placeholders})",
+                    (self.provider.name, *unused_ids),
+                )
+            return
+        if requests_used > reserved:
+            with self.db.transaction(immediate=True) as conn:
+                for _ in range(requests_used - reserved):
+                    conn.execute(
+                        "INSERT INTO provider_requests(provider, requested_at) VALUES (?, ?)",
+                        (self.provider.name, to_iso(now)),
+                    )
 
     @staticmethod
     def _sanitize_errors(errors: list[str]) -> list[str]:
@@ -516,6 +592,12 @@ class Scanner:
             "authority_rpc_lookups": 0,
             "authority_lookup_pool_ids": [],
             "authority_lookup_pool_count": 0,
+            "holder_enrichment_requests": 0,
+            "holder_enrichment_pool_ids": [],
+            "holder_enrichment_success_pool_ids": [],
+            "holder_enrichment_failures": [],
+            "holder_enrichment_skipped": [],
+            "holder_compute_unit_usage": {},
             "partial_reasons": [],
             "warnings": [],
             "complete": False,
@@ -722,6 +804,234 @@ class Scanner:
             )
         return apply_mint_account_evidence(snapshot, cache[address], now)
 
+    async def _enrich_snapshot_solana_holder(
+        self,
+        snapshot: TokenSnapshot,
+        now: datetime,
+        mint_cache: dict[str, Any],
+        cache: dict[str, HolderConcentrationFetch],
+        stats: dict[str, Any],
+    ) -> TokenSnapshot:
+        if self.solana_holder_source is None:
+            return snapshot
+        if snapshot.synthetic or snapshot.chain != "solana":
+            stats.setdefault("skipped", []).append(
+                {"pool_id": snapshot.pair_key, "reason": "SOLANA_HOLDER_LIVE_DATA_ONLY"}
+            )
+            return snapshot
+        usable, _ = snapshot.field_is_usable(
+            "top10_holder_pct", now, self.config.app.stale_after_seconds,
+            expected_chain="solana", expected_token_address=snapshot.token_address,
+            expected_pair_address=snapshot.pair_address,
+        )
+        if usable:
+            return snapshot
+        mint = snapshot.token_address
+        result = cache.get(mint)
+        if result is None:
+            if int(stats.get("mints", 0)) >= int(
+                self.config.mint_authority_rpc.holder_max_mints_per_scan
+            ):
+                stats.setdefault("skipped", []).append(
+                    {"pool_id": snapshot.pair_key, "reason": "SOLANA_HOLDER_PER_SCAN_MINT_CAP"}
+                )
+                return snapshot
+            stats["mints"] = int(stats.get("mints", 0)) + 1
+            stats.setdefault("pool_ids", []).append(snapshot.pair_key)
+            fetch = mint_cache.get(mint)
+            owner_program = getattr(fetch, "owner_program", None) if fetch is not None else None
+            data = getattr(fetch, "data", None) if fetch is not None else None
+            fetch_error = getattr(fetch, "error", None) if fetch is not None else "MINT_ACCOUNT_FETCH_MISSING"
+            if fetch_error or not isinstance(data, (bytes, bytearray)) or not owner_program:
+                result = HolderConcentrationFetch(
+                    mint_address=mint,
+                    source="configured_rpc",
+                    endpoint="configured_rpc",
+                    observed_at=now,
+                    owner_program=owner_program,
+                    error=(str(fetch_error)[:160] if fetch_error else "MINT_ACCOUNT_DATA_UNAVAILABLE"),
+                )
+            elif mint == "So11111111111111111111111111111111111111112":
+                result = HolderConcentrationFetch(
+                    mint_address=mint,
+                    source="configured_rpc",
+                    endpoint="configured_rpc",
+                    observed_at=now,
+                    owner_program=owner_program,
+                    error="WRAPPED_SOL_NATIVE_MINT_UNSUPPORTED",
+                )
+            else:
+                try:
+                    parsed_mint = parse_spl_mint_account(bytes(data), owner_program)
+                    if not parsed_mint.is_initialized:
+                        raise ValueError("UNINITIALIZED_MINT")
+                    if parsed_mint.has_unreviewed_extensions:
+                        raise ValueError("TOKEN_2022_UNSUPPORTED_MINT_EXTENSION")
+                    method = getattr(self.solana_holder_source, "get_top10_concentration", None)
+                    if not callable(method):
+                        raise ValueError("SOLANA_HOLDER_SOURCE_METHOD_MISSING")
+                    timeout = float(getattr(self.solana_holder_source, "timeout_seconds", 10.0))
+                    result = await asyncio.wait_for(
+                        method(mint, parsed_mint.owner_program, parsed_mint.decimals, now),
+                        timeout=max(2.0, timeout * 2.0 + 1.0),
+                    )
+                    if not isinstance(result, HolderConcentrationFetch):
+                        raise ValueError("SOLANA_HOLDER_SOURCE_RESULT_INVALID")
+                except TimeoutError:
+                    result = HolderConcentrationFetch(
+                        mint_address=mint,
+                        source="configured_rpc",
+                        endpoint="configured_rpc",
+                        observed_at=now,
+                        owner_program=owner_program,
+                        error="SOLANA_HOLDER_TIMEOUT",
+                    )
+                except Exception as exc:
+                    reason = str(exc).split(":", 1)[0][:120] or type(exc).__name__
+                    result = HolderConcentrationFetch(
+                        mint_address=mint,
+                        source="configured_rpc",
+                        endpoint="configured_rpc",
+                        observed_at=now,
+                        owner_program=owner_program,
+                        error=f"SOLANA_HOLDER_VALIDATION_ERROR:{reason}",
+                    )
+            cache[mint] = result
+            stats["rpc_requests"] = int(stats.get("rpc_requests", 0)) + int(result.requests_used)
+            if not result.ok:
+                stats.setdefault("failures", []).append(
+                    {"pool_id": snapshot.pair_key, "reason": result.error or "SOLANA_HOLDER_UNKNOWN"}
+                )
+            else:
+                stats.setdefault("success_pool_ids", []).append(snapshot.pair_key)
+        return apply_holder_concentration_evidence(snapshot, result, now)
+
+    def _reserve_birdeye_holder_request(self, now: datetime) -> str | None:
+        """Reserve one bounded monthly-CU and 1-rps Holder request before I/O."""
+
+        cfg = self.config.birdeye_holder
+        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        with self.db.transaction(immediate=True) as conn:
+            conn.execute(
+                "DELETE FROM provider_requests WHERE provider = ? AND requested_at < ?",
+                (BIRDEYE_HOLDER_LABEL, to_iso(now - timedelta(days=45))),
+            )
+            used_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM provider_requests WHERE provider = ? AND requested_at >= ?",
+                (BIRDEYE_HOLDER_LABEL, to_iso(month_start)),
+            ).fetchone()
+            used_requests = int(used_row["c"]) if used_row else 0
+            budget_requests = int(cfg.monthly_compute_unit_budget) // BIRDEYE_HOLDER_COST_CU
+            if used_requests >= budget_requests:
+                return "BIRDEYE_HOLDER_MONTHLY_CU_BUDGET_EXHAUSTED"
+            rps_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM provider_requests WHERE provider = ? AND requested_at > ?",
+                (BIRDEYE_HOLDER_LABEL, to_iso(now - timedelta(seconds=1))),
+            ).fetchone()
+            if int(rps_row["c"] if rps_row else 0) >= BIRDEYE_HOLDER_MAX_RPS:
+                return "BIRDEYE_HOLDER_RATE_LIMITED_1_RPS"
+            conn.execute(
+                "INSERT INTO provider_requests(provider, requested_at) VALUES (?, ?)",
+                (BIRDEYE_HOLDER_LABEL, to_iso(now)),
+            )
+        return None
+
+    def _holder_monthly_usage(self, now: datetime) -> dict[str, int]:
+        cfg = self.config.birdeye_holder
+        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        row = self.db.fetchone(
+            "SELECT COUNT(*) AS c FROM provider_requests WHERE provider = ? AND requested_at >= ?",
+            (BIRDEYE_HOLDER_LABEL, to_iso(month_start)),
+        )
+        requests = int(row["c"]) if row else 0
+        used_cu = requests * BIRDEYE_HOLDER_COST_CU
+        return {
+            "request_count_this_month": requests,
+            "compute_units_used": used_cu,
+            "compute_units_per_request": BIRDEYE_HOLDER_COST_CU,
+            "monthly_compute_unit_budget": int(cfg.monthly_compute_unit_budget),
+            "compute_units_remaining": max(0, int(cfg.monthly_compute_unit_budget) - used_cu),
+            "max_requests_per_scan": int(cfg.max_requests_per_scan),
+            "max_requests_per_second": BIRDEYE_HOLDER_MAX_RPS,
+        }
+
+    async def _enrich_snapshot_holder(
+        self,
+        snapshot: TokenSnapshot,
+        now: datetime,
+        stats: dict[str, Any],
+    ) -> TokenSnapshot:
+        cfg = self.config.birdeye_holder
+        if self.holder_source is None or not cfg.enabled:
+            return snapshot
+        if self.smoke_mode:
+            stats.setdefault("skipped", []).append(
+                {"pool_id": snapshot.pair_key, "reason": "BIRDEYE_HOLDER_DISABLED_IN_SMOKE_MODE"}
+            )
+            return snapshot
+        if snapshot.synthetic or snapshot.chain != "solana":
+            stats.setdefault("skipped", []).append(
+                {"pool_id": snapshot.pair_key, "reason": "BIRDEYE_HOLDER_LIVE_SOLANA_ONLY"}
+            )
+            return snapshot
+        usable, _ = snapshot.field_is_usable(
+            "top10_holder_pct", now, self.config.app.stale_after_seconds,
+            expected_chain="solana", expected_token_address=snapshot.token_address,
+            expected_pair_address=snapshot.pair_address,
+        )
+        if usable:
+            return snapshot
+        if int(stats.get("requests", 0)) >= int(cfg.max_requests_per_scan):
+            stats.setdefault("skipped", []).append(
+                {"pool_id": snapshot.pair_key, "reason": "BIRDEYE_HOLDER_PER_SCAN_CAP"}
+            )
+            return snapshot
+        reservation_error = self._reserve_birdeye_holder_request(now)
+        if reservation_error:
+            stats.setdefault("failures", []).append(
+                {"pool_id": snapshot.pair_key, "reason": reservation_error}
+            )
+            return snapshot
+        stats["requests"] = int(stats.get("requests", 0)) + 1
+        stats.setdefault("pool_ids", []).append(snapshot.pair_key)
+        try:
+            result = await asyncio.to_thread(
+                self.holder_source.get_top10_wallet_concentration,
+                snapshot.token_address,
+                now,
+            )
+        except Exception:
+            stats.setdefault("failures", []).append(
+                {"pool_id": snapshot.pair_key, "reason": "BIRDEYE_HOLDER_CLIENT_ERROR"}
+            )
+            return snapshot
+        if not getattr(result, "ok", False) or getattr(result, "value_pct", None) is None:
+            reason = str(getattr(result, "reason", "BIRDEYE_HOLDER_UNKNOWN"))[:100]
+            stats.setdefault("failures", []).append(
+                {"pool_id": snapshot.pair_key, "reason": reason}
+            )
+            return snapshot
+        snapshot.fields["top10_holder_pct"] = FieldValue(
+            value=float(result.value_pct),
+            observed_at=ensure_utc(result.observed_at),
+            source=str(getattr(result, "provider", BIRDEYE_HOLDER_LABEL)),
+            synthetic=False,
+            verified=True,
+            note=(
+                "Birdeye wallet-mode top-10 balance concentration; 30 CU/request. "
+                "Holder balances do not establish trade activity or wallet identity beyond owner aggregation."
+            ),
+            chain="solana",
+            token_address=snapshot.token_address,
+            pair_address=snapshot.pair_address,
+            endpoint=str(getattr(result, "endpoint", "/defi/v3/token/holder")),
+            query=getattr(result, "query", None),
+            raw_hash=getattr(result, "raw_hash", None),
+        )
+        snapshot.fetched_at = max(snapshot.fetched_at, ensure_utc(result.observed_at))
+        stats.setdefault("success_pool_ids", []).append(snapshot.pair_key)
+        return snapshot
+
     @staticmethod
     def _refresh_failure_decision(
         decision: RiskDecision, failure_reason: str
@@ -763,11 +1073,20 @@ class Scanner:
         coverage = self._empty_coverage()
         authority_cache: dict[str, Any] = {}
         authority_stats: dict[str, Any] = {"requests": 0, "pool_ids": []}
+        holder_rpc_cache: dict[str, HolderConcentrationFetch] = {}
+        holder_rpc_stats: dict[str, Any] = {
+            "mints": 0, "rpc_requests": 0, "pool_ids": [],
+            "success_pool_ids": [], "failures": [], "skipped": [],
+        }
+        holder_stats: dict[str, Any] = {
+            "requests": 0, "pool_ids": [], "success_pool_ids": [],
+            "failures": [], "skipped": [],
+        }
 
         try:
             self._mark_orphans(now)
             scan_id = self._create_scan(now, trigger)
-            self._reserve_requests(now)
+            fetch_reservation_ids = self._reserve_requests(now)
             provider_timeout = getattr(self.provider, "timeout_seconds", None)
             if provider_timeout is None:
                 provider_timeout = self.config.dexscreener.timeout_seconds
@@ -792,6 +1111,10 @@ class Scanner:
                 logger.warning("Unexpected provider failure type=%s", type(exc).__name__)
                 errors.append(f"PROVIDER_ERROR_{type(exc).__name__}")
                 batch = None
+            if batch is not None:
+                self._finalize_request_reservations(
+                    fetch_reservation_ids, getattr(batch, "requests_used", None), now
+                )
             coverage["market_page_requests"] = self._market_page_request_count(batch)
 
             if batch is not None:
@@ -980,8 +1303,12 @@ class Scanner:
                         key = f"{row['chain']}:{row['pool_address']}"
                         if key not in current_versions:
                             refresh_failures[key] = "REFRESH_UNSUPPORTED"
+                refresh_reservation_ids: list[int] = []
                 if refresh_requested_keys:
-                    granted = self._reserve_refresh_requests(now, len(refresh_requested_keys))
+                    refresh_reservation_ids = self._reserve_refresh_requests(
+                        now, len(refresh_requested_keys)
+                    )
+                    granted = len(refresh_reservation_ids)
                     if granted < len(refresh_requested_keys):
                         dropped = refresh_requested_keys[granted:]
                         refresh_requested_keys = refresh_requested_keys[:granted]
@@ -1029,6 +1356,11 @@ class Scanner:
                         errors.append(message)
                         refresh_errors = [message]
                     if refresh_batch is not None:
+                        self._finalize_request_reservations(
+                            refresh_reservation_ids,
+                            getattr(refresh_batch, "requests_used", None),
+                            now,
+                        )
                         refresh_raw_to_id, refresh_raw_stored, refresh_persist_errors = (
                             self._persist_raw_responses(refresh_batch, scan_id, now)
                         )
@@ -1167,6 +1499,7 @@ class Scanner:
                     if snapshot is None or snapshot_id is None:
                         continue
                     if self.mint_account_source is not None:
+                        before_authorities = snapshot.model_copy(deep=True)
                         snapshot = await self._enrich_snapshot_authorities(
                             snapshot, now, authority_cache, authority_stats
                         )
@@ -1193,7 +1526,142 @@ class Scanner:
                                 )
                         except Exception:
                             errors.append("AUTHORITY_EVIDENCE_PERSIST_FAILED")
+                            # Evidence that could not be durably tied to this snapshot must
+                            # not be used by the in-memory paper risk decision either.
+                            snapshot = before_authorities
+                    before_rpc_holder_snapshot = snapshot.model_copy(deep=True)
+                    before_rpc_holder_json = json_dumps(before_rpc_holder_snapshot.serializable())
+                    snapshot = await self._enrich_snapshot_solana_holder(
+                        snapshot, now, authority_cache, holder_rpc_cache, holder_rpc_stats
+                    )
+                    if json_dumps(snapshot.serializable()) != before_rpc_holder_json:
+                        try:
+                            with self.db.transaction(immediate=True) as conn:
+                                conn.execute(
+                                    "UPDATE snapshots SET payload_json = ?, fetched_at = ? WHERE id = ?",
+                                    (json_dumps(snapshot.serializable()), to_iso(snapshot.fetched_at), snapshot_id),
+                                )
+                                conn.execute(
+                                    "UPDATE pool_evaluation_queue SET snapshot_json = ? WHERE id = ? AND status = 'PENDING'",
+                                    (json_dumps(snapshot.serializable()), int(row["id"])),
+                                )
+                        except Exception:
+                            errors.append("SOLANA_HOLDER_EVIDENCE_PERSIST_FAILED")
+                            holder_rpc_stats.setdefault("failures", []).append(
+                                {"pool_id": snapshot.pair_key, "reason": "EVIDENCE_PERSIST_FAILED"}
+                            )
+                            holder_rpc_stats["success_pool_ids"] = [
+                                key for key in holder_rpc_stats.get("success_pool_ids", [])
+                                if key != snapshot.pair_key
+                            ]
+                            snapshot = before_rpc_holder_snapshot
+                    before_holder_snapshot = snapshot.model_copy(deep=True)
+                    before_holder = json_dumps(before_holder_snapshot.serializable())
+                    snapshot = await self._enrich_snapshot_holder(snapshot, now, holder_stats)
+                    if json_dumps(snapshot.serializable()) != before_holder:
+                        enriched_snapshot = snapshot
+                        try:
+                            with self.db.transaction(immediate=True) as conn:
+                                conn.execute(
+                                    "UPDATE snapshots SET payload_json = ?, fetched_at = ? WHERE id = ?",
+                                    (
+                                        json_dumps(enriched_snapshot.serializable()),
+                                        to_iso(enriched_snapshot.fetched_at),
+                                        snapshot_id,
+                                    ),
+                                )
+                                conn.execute(
+                                    "UPDATE pool_evaluation_queue SET snapshot_json = ? WHERE id = ? AND status = 'PENDING'",
+                                    (json_dumps(enriched_snapshot.serializable()), int(row["id"])),
+                                )
+                        except Exception:
+                            errors.append("HOLDER_EVIDENCE_PERSIST_FAILED")
+                            holder_stats.setdefault("failures", []).append(
+                                {"pool_id": snapshot.pair_key, "reason": "HOLDER_EVIDENCE_PERSIST_FAILED"}
+                            )
+                            holder_stats["success_pool_ids"] = [
+                                key for key in holder_stats.get("success_pool_ids", [])
+                                if key != snapshot.pair_key
+                            ]
+                            # A value that could not be durably tied to its provenance
+                            # must not participate in the paper risk decision.
+                            snapshot = before_holder_snapshot
                     decision = self.risk.assess(snapshot, now, snapshot_id=snapshot_id)
+                    if (
+                        self.paper.require_live_quotes
+                        and decision.label == "HOLD_INSUFFICIENT_DATA"
+                        and decision.missing_critical == ["estimated_price_impact_pct"]
+                    ):
+                        impact_result = self.paper.fetch_risk_price_impact(
+                            snapshot=snapshot, now=now
+                        )
+                        old_impact_field = snapshot.fields.get("estimated_price_impact_pct")
+                        old_fetched_at = snapshot.fetched_at
+                        old_impact_evidence = snapshot.raw.get("risk_price_impact_quote")
+                        snapshot.raw["risk_price_impact_quote"] = impact_result["evidence"]
+                        if impact_result["ok"]:
+                            quote_result = impact_result["quote"]
+                            assert quote_result is not None and quote_result.observed_at is not None
+                            provider_impact = float(impact_result["provider_price_impact_pct"])
+                            risk_impact = float(impact_result["risk_price_impact_pct"])
+                            snapshot.fields["estimated_price_impact_pct"] = FieldValue(
+                                value=risk_impact,
+                                observed_at=quote_result.observed_at,
+                                source=quote_result.provider,
+                                synthetic=False,
+                                verified=True,
+                                note=(
+                                    f"Provider signed priceImpact {provider_impact:.6g}% for a "
+                                    "$1,000 USDC quote; negative favorable values are floored "
+                                    "to 0% for adverse-risk scoring. Quote is not a fill and has "
+                                    "no upstream source timestamp."
+                                ),
+                                chain=snapshot.chain,
+                                token_address=snapshot.token_address,
+                                pair_address=snapshot.pair_address,
+                                endpoint=quote_result.provider,
+                                query=(
+                                    f"input=USDC;output={snapshot.token_address};"
+                                    f"amount_raw={impact_result['amount_raw']}"
+                                ),
+                                raw_hash=quote_result.raw_hash,
+                            )
+                            snapshot.fetched_at = max(snapshot.fetched_at, quote_result.observed_at)
+                        try:
+                            with self.db.transaction(immediate=True) as conn:
+                                conn.execute(
+                                    "UPDATE snapshots SET payload_json = ?, fetched_at = ? WHERE id = ?",
+                                    (
+                                        json_dumps(snapshot.serializable()),
+                                        to_iso(snapshot.fetched_at),
+                                        snapshot_id,
+                                    ),
+                                )
+                                conn.execute(
+                                    "UPDATE pool_evaluation_queue SET snapshot_json = ? "
+                                    "WHERE id = ? AND status = 'PENDING'",
+                                    (json_dumps(snapshot.serializable()), int(row["id"])),
+                                )
+                        except Exception:
+                            errors.append("RISK_IMPACT_EVIDENCE_PERSIST_FAILED")
+                            if impact_result["ok"]:
+                                if old_impact_field is None:
+                                    snapshot.fields.pop("estimated_price_impact_pct", None)
+                                else:
+                                    snapshot.fields["estimated_price_impact_pct"] = old_impact_field
+                                snapshot.fetched_at = old_fetched_at
+                            if old_impact_evidence is None:
+                                snapshot.raw.pop("risk_price_impact_quote", None)
+                            else:
+                                snapshot.raw["risk_price_impact_quote"] = old_impact_evidence
+                            decision = self.risk.assess(
+                                snapshot, now, snapshot_id=snapshot_id
+                            )
+                        else:
+                            if impact_result["ok"]:
+                                decision = self.risk.assess(
+                                    snapshot, now, snapshot_id=snapshot_id
+                                )
                     if failure_reason:
                         decision = self._refresh_failure_decision(decision, failure_reason)
                     try:
@@ -1490,6 +1958,38 @@ class Scanner:
             authority_pool_ids = list(dict.fromkeys(authority_stats.get("pool_ids", [])))
             coverage["authority_lookup_pool_ids"] = authority_pool_ids
             coverage["authority_lookup_pool_count"] = len(authority_pool_ids)
+            coverage["solana_holder_rpc"] = {
+                "enabled": bool(self.config.mint_authority_rpc.holder_concentration_enabled),
+                "endpoint": "configured_rpc",
+                "commitment": "finalized",
+                "slot_policy": "EXACT_EQUAL_CONTEXT_SLOTS_ONLY",
+                "raw_supply_reconciliation_required": True,
+                "mints_attempted": int(holder_rpc_stats.get("mints", 0)),
+                "rpc_requests": int(holder_rpc_stats.get("rpc_requests", 0)),
+                "max_mints_per_scan": int(self.config.mint_authority_rpc.holder_max_mints_per_scan),
+                "pool_ids": list(dict.fromkeys(holder_rpc_stats.get("pool_ids", []))),
+                "success_pool_ids": list(dict.fromkeys(holder_rpc_stats.get("success_pool_ids", []))),
+                "failures": list(holder_rpc_stats.get("failures", [])),
+                "skipped": list(holder_rpc_stats.get("skipped", [])),
+            }
+            coverage["birdeye_holder"] = {
+                "enabled": bool(self.config.birdeye_holder.enabled),
+                "credential_configured": bool(
+                    self.config.birdeye_holder.api_key
+                    and self.config.birdeye_holder.api_key.get_secret_value()
+                ),
+                "entitlement_status": (
+                    "VERIFIED_SUCCESS_THIS_SCAN"
+                    if holder_stats.get("success_pool_ids")
+                    else "UNVERIFIED"
+                ),
+                "requests_reserved": int(holder_stats.get("requests", 0)),
+                "request_pool_ids": list(dict.fromkeys(holder_stats.get("pool_ids", []))),
+                "success_pool_ids": list(dict.fromkeys(holder_stats.get("success_pool_ids", []))),
+                "failures": list(holder_stats.get("failures", [])),
+                "skipped": list(holder_stats.get("skipped", [])),
+                "compute_unit_usage": self._holder_monthly_usage(now),
+            }
             meta["coverage"] = coverage
             try:
                 if scan_id is not None:

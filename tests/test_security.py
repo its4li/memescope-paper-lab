@@ -136,7 +136,13 @@ def test_mint_authority_rpc_uses_guarded_namespace_and_safe_fields(config):
 
     assert "mint_authority_rpc" in Config.model_fields
     assert "solana_rpc" not in Config.model_fields
-    assert set(MintAuthorityRpcConfig.model_fields) == {"enabled", "url", "timeout_seconds"}
+    assert set(MintAuthorityRpcConfig.model_fields) == {
+        "enabled",
+        "url",
+        "timeout_seconds",
+        "holder_concentration_enabled",
+        "holder_max_mints_per_scan",
+    }
     forbidden = (
         "key",
         "secret",
@@ -155,6 +161,7 @@ def test_mint_authority_rpc_uses_guarded_namespace_and_safe_fields(config):
     ), list(MintAuthorityRpcConfig.model_fields)
     assert config.mint_authority_rpc.enabled is False
     assert config.mint_authority_rpc.url == ""
+    assert config.mint_authority_rpc.holder_concentration_enabled is False
 
 
 def test_mint_authority_rpc_url_rejects_unsafe_patterns_without_echoing_secret():

@@ -8,7 +8,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -311,6 +311,8 @@ class MintAuthorityRpcConfig(BaseModel):
     enabled: bool = False
     url: str = ""
     timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    holder_concentration_enabled: bool = False
+    holder_max_mints_per_scan: int = Field(default=12, ge=1, le=12)
 
     @field_validator("url")
     @classmethod
@@ -324,6 +326,10 @@ class MintAuthorityRpcConfig(BaseModel):
         if self.enabled and not self.url:
             raise ValueError(
                 "mint_authority_rpc.enabled=true requires an explicit mint_authority_rpc.url"
+            )
+        if self.holder_concentration_enabled and not (self.enabled and self.url):
+            raise ValueError(
+                "holder_concentration_enabled=true requires enabled mint_authority_rpc and its explicit URL"
             )
         return self
 
@@ -342,6 +348,7 @@ class QuoteConfig(BaseModel):
     timeout_seconds: float = Field(default=8.0, gt=0, le=60)
     max_requests_per_minute: int = Field(default=30, ge=1, le=30)
     min_interval_seconds: float = Field(default=2.0, ge=0.0, le=60)
+    max_quote_age_seconds: int = Field(default=30, ge=1, le=300)
     notes: str = (
         "Optional read-only quote source; keyless, single GET, no API key or auth header, "
         "no transaction submission. A quote is not an executed trade or guaranteed fill."
@@ -351,6 +358,37 @@ class QuoteConfig(BaseModel):
     @classmethod
     def validate_base_url(cls, value: str) -> str:
         return _validate_https_base_url(value)
+
+
+class BirdeyeHolderConfig(BaseModel):
+    """Optional wallet-mode holder concentration evidence, disabled by default."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    enabled: bool = False
+    max_requests_per_scan: Literal[0, 1] = 0
+    monthly_compute_unit_budget: int = Field(default=0, ge=0, le=30_000)
+    api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
+
+    @field_validator("api_key", mode="before")
+    @classmethod
+    def normalize_api_key(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def validate_budget(self) -> "BirdeyeHolderConfig":
+        if self.enabled:
+            if self.api_key is None or not self.api_key.get_secret_value().strip():
+                raise ValueError("birdeye_holder.enabled=true requires MEMESCOPE_BIRDEYE_HOLDER_API_KEY")
+            if self.max_requests_per_scan != 1:
+                raise ValueError("enabled Birdeye Holder requires max_requests_per_scan=1")
+            if self.monthly_compute_unit_budget < 30:
+                raise ValueError("enabled Birdeye Holder requires a monthly budget of at least 30 CU")
+        elif self.max_requests_per_scan != 0:
+            raise ValueError("disabled Birdeye Holder must have max_requests_per_scan=0")
+        return self
 
 
 class LivePaperConfig(BaseModel):
@@ -377,6 +415,7 @@ class Config(BaseModel):
     geckoterminal: GeckoTerminalConfig = Field(default_factory=GeckoTerminalConfig)
     mint_authority_rpc: MintAuthorityRpcConfig = Field(default_factory=MintAuthorityRpcConfig)
     quote: QuoteConfig = Field(default_factory=QuoteConfig)
+    birdeye_holder: BirdeyeHolderConfig = Field(default_factory=BirdeyeHolderConfig)
     live_paper: LivePaperConfig = Field(default_factory=LivePaperConfig)
     data_mode: Literal["demo", "dexscreener", "geckoterminal"] = "demo"
     config_path: str = ""
@@ -547,6 +586,14 @@ def load_config(path: str | Path | None = None, environ: dict[str, str] | None =
         rpc_raw["url"] = env["MEMESCOPE_MINT_AUTHORITY_RPC_URL"].strip()
     if "MEMESCOPE_MINT_AUTHORITY_RPC_TIMEOUT_SECONDS" in env:
         rpc_raw["timeout_seconds"] = float(env["MEMESCOPE_MINT_AUTHORITY_RPC_TIMEOUT_SECONDS"])
+    if "MEMESCOPE_SOLANA_HOLDER_RPC_ENABLED" in env:
+        rpc_raw["holder_concentration_enabled"] = _parse_bool(
+            env["MEMESCOPE_SOLANA_HOLDER_RPC_ENABLED"]
+        )
+    if "MEMESCOPE_SOLANA_HOLDER_RPC_MAX_MINTS_PER_SCAN" in env:
+        rpc_raw["holder_max_mints_per_scan"] = int(
+            env["MEMESCOPE_SOLANA_HOLDER_RPC_MAX_MINTS_PER_SCAN"]
+        )
     data["mint_authority_rpc"] = rpc_raw
 
     live_raw = dict(data.get("live_paper") or {})
@@ -565,7 +612,28 @@ def load_config(path: str | Path | None = None, environ: dict[str, str] | None =
         quote_raw["max_requests_per_minute"] = int(env["MEMESCOPE_QUOTE_MAX_REQUESTS_PER_MINUTE"])
     if "MEMESCOPE_QUOTE_MIN_INTERVAL_SECONDS" in env:
         quote_raw["min_interval_seconds"] = float(env["MEMESCOPE_QUOTE_MIN_INTERVAL_SECONDS"])
+    if "MEMESCOPE_QUOTE_MAX_AGE_SECONDS" in env:
+        quote_raw["max_quote_age_seconds"] = int(env["MEMESCOPE_QUOTE_MAX_AGE_SECONDS"])
     data["quote"] = quote_raw
+
+    birdeye_raw = dict(data.get("birdeye_holder") or {})
+    if "api_key" in birdeye_raw:
+        raise ValueError("Birdeye API keys must be supplied through environment, not YAML")
+    if "MEMESCOPE_BIRDEYE_HOLDER_ENABLED" in env:
+        birdeye_raw["enabled"] = _parse_bool(env["MEMESCOPE_BIRDEYE_HOLDER_ENABLED"])
+    if "MEMESCOPE_BIRDEYE_HOLDER_MAX_REQUESTS_PER_SCAN" in env:
+        birdeye_raw["max_requests_per_scan"] = int(
+            env["MEMESCOPE_BIRDEYE_HOLDER_MAX_REQUESTS_PER_SCAN"]
+        )
+    if "MEMESCOPE_BIRDEYE_HOLDER_MONTHLY_COMPUTE_UNIT_BUDGET" in env:
+        birdeye_raw["monthly_compute_unit_budget"] = int(
+            env["MEMESCOPE_BIRDEYE_HOLDER_MONTHLY_COMPUTE_UNIT_BUDGET"]
+        )
+    if "MEMESCOPE_BIRDEYE_HOLDER_API_KEY" in env:
+        key_value = env["MEMESCOPE_BIRDEYE_HOLDER_API_KEY"].strip()
+        if key_value:
+            birdeye_raw["api_key"] = SecretStr(key_value)
+    data["birdeye_holder"] = birdeye_raw
 
     config = Config.model_validate(data)
     if config.llm.enabled is not False:

@@ -17,6 +17,7 @@ from memescope.providers.demo import build_demo_snapshots
 from memescope.providers.quote import (
     QUOTE_PROVIDER_LABEL,
     USDC_MINT,
+    QuoteFetchResult,
     ReadOnlyQuoteProvider,
 )
 from memescope.risk import RiskEngine
@@ -74,6 +75,50 @@ def _quote_provider(config, handler, *, sleep_calls=None):
         time_fn=lambda: 1000.0,
     )
     return provider
+
+
+class _FixtureQuoteSource:
+    def __init__(self, observed_times, *, invalid_output_indexes=(), fee_bps: int | None = 10):
+        self.observed_times = list(observed_times)
+        self.invalid_output_indexes = set(invalid_output_indexes)
+        self.fee_bps = fee_bps
+        self.calls = 0
+
+    def get_quote(self, input_mint, output_mint, amount_raw, now):
+        index = self.calls
+        self.calls += 1
+        observed_at = self.observed_times[index]
+        if index in self.invalid_output_indexes:
+            out_amount_raw = 0
+        elif output_mint == USDC_MINT:
+            out_amount_raw = max(1, int(Decimal(amount_raw) * Decimal("0.0006")))
+        else:
+            out_amount_raw = amount_raw * 2000
+        if observed_at is None:
+            return {
+                "ok": True,
+                "status": "QUOTED",
+                "provider": QUOTE_PROVIDER_LABEL,
+                "input_mint": input_mint,
+                "output_mint": output_mint,
+                "in_amount_raw": amount_raw,
+                "out_amount_raw": out_amount_raw,
+                "fee_bps": self.fee_bps,
+                "price_impact_pct": 0.1,
+                "observed_at": None,
+            }
+        return QuoteFetchResult(
+            ok=True,
+            status="QUOTED",
+            provider=QUOTE_PROVIDER_LABEL,
+            input_mint=input_mint,
+            output_mint=output_mint,
+            in_amount_raw=amount_raw,
+            out_amount_raw=out_amount_raw,
+            fee_bps=self.fee_bps,
+            price_impact_pct=0.1,
+            observed_at=observed_at,
+        )
 
 
 class _SingleSnapshotProvider:
@@ -148,6 +193,66 @@ def test_quote_provider_single_get_keyless_contract_and_validation():
     assert "https://" not in repr(provider)
 
 
+def test_quote_provider_preserves_fee_settlement_and_unpriced_network_costs():
+    token = "MintAddress111111111111111111111111111111111"
+    payer = "11111111111111111111111111111111"
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        assert "taker" not in request.url.params
+        payload = _quote_payload(
+            input_mint=USDC_MINT,
+            output_mint=token,
+            amount_raw=6_000_000,
+            out_amount_raw=11_988_000_000,
+            fee_bps=10,
+        )
+        payload.update(
+            {
+                "feeMint": USDC_MINT,
+                "platformFee": {"amount": "6000", "feeBps": 10, "feeMint": USDC_MINT},
+                "signatureFeeLamports": 5000,
+                "signatureFeePayer": payer,
+                "prioritizationFeeLamports": 25000,
+                "prioritizationFeePayer": payer,
+                "rentFeeLamports": 0,
+                "rentFeePayer": payer,
+                "gasless": False,
+                "transaction": None,
+            }
+        )
+        return httpx.Response(200, json=payload)
+
+    provider = ReadOnlyQuoteProvider(
+        QuoteConfig(enabled=True, min_interval_seconds=0.0),
+        transport=httpx.MockTransport(handler),
+        sleep_fn=lambda _delay: None,
+        time_fn=lambda: 1000.0,
+    )
+    result = provider.get_quote(USDC_MINT, token, 6_000_000, FIXED_NOW)
+    serialized = result.serializable()
+
+    assert result.ok is True
+    assert result.fee_mint == USDC_MINT
+    assert result.platform_fee_amount_raw == 6000
+    assert result.platform_fee_bps == 10
+    assert result.platform_fee_mint == USDC_MINT
+    assert serialized["signature_fee_payer"] == payer
+    assert serialized["prioritization_fee_payer"] == payer
+    assert serialized["rent_fee_payer"] == payer
+    assert serialized["signature_fee_lamports"] == 5000
+    assert serialized["prioritization_fee_lamports"] == 25000
+    assert serialized["rent_fee_lamports"] == 0
+    assert serialized["execution_status"] == "QUOTE_ONLY_NOT_EXECUTED"
+    assert serialized["network_costs"]["coverage"] == "ALL_COMPONENTS_REPORTED"
+    assert serialized["network_costs"]["reported_components_sum_lamports"] == 30_000
+    assert serialized["network_costs"]["usd_value"] is None
+    assert serialized["network_costs"]["usd_value_status"] == "UNPRICED_NO_SOL_USD_CONVERSION"
+    assert serialized["network_costs"]["payer_attribution_status"] == "QUOTE_ONLY_NO_EXECUTED_SETTLEMENT"
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize(
     ("response", "expected_reason"),
     [
@@ -190,6 +295,45 @@ def test_quote_provider_single_get_keyless_contract_and_validation():
                 },
             ),
             "QUOTE_INVALID_FEE_BPS",
+        ),
+        (
+            httpx.Response(
+                200,
+                json={
+                    "inputMint": USDC_MINT,
+                    "outputMint": "MintAddress111111111111111111111111111111111",
+                    "inAmount": "6000000",
+                    "outAmount": "12000000000",
+                    "feeBps": 10001,
+                },
+            ),
+            "QUOTE_INVALID_FEE_BPS",
+        ),
+        (
+            httpx.Response(
+                200,
+                json={
+                    "inputMint": USDC_MINT,
+                    "outputMint": "MintAddress111111111111111111111111111111111",
+                    "inAmount": "6000000",
+                    "outAmount": "12000000000",
+                    "signatureFeeLamports": -1,
+                },
+            ),
+            "QUOTE_INVALID_NETWORK_FEE",
+        ),
+        (
+            httpx.Response(
+                200,
+                json={
+                    "inputMint": USDC_MINT,
+                    "outputMint": "MintAddress111111111111111111111111111111111",
+                    "inAmount": "6000000",
+                    "outAmount": "12000000000",
+                    "platformFee": {"amount": "not-an-amount", "feeBps": 10},
+                },
+            ),
+            "QUOTE_INVALID_PLATFORM_FEE",
         ),
     ],
 )
@@ -289,6 +433,21 @@ def test_quote_config_validates_base_url_without_echoing_secrets():
     with pytest.raises(ValidationError) as exc_info:
         QuoteConfig(enabled=True, base_url=f"https://user:{secret}@api.example.invalid")
     assert secret not in str(exc_info.value)
+
+
+def test_quote_max_age_is_configurable_and_bounded():
+    from pydantic import ValidationError
+    from memescope.config import load_config
+
+    assert QuoteConfig(max_quote_age_seconds=17).max_quote_age_seconds == 17
+    env_config = load_config(
+        environ={"MEMESCOPE_ENV": "test", "MEMESCOPE_QUOTE_MAX_AGE_SECONDS": "19"}
+    )
+    assert env_config.quote.max_quote_age_seconds == 19
+    with pytest.raises(ValidationError):
+        QuoteConfig(max_quote_age_seconds=0)
+    with pytest.raises(ValidationError):
+        QuoteConfig(max_quote_age_seconds=301)
 
 
 def test_quote_secrets_in_hostname_and_path_never_reach_logs_errors_or_sqlite(
@@ -429,15 +588,24 @@ def test_live_paper_buy_uses_quote_derived_price_and_reconciles(config, snapshot
         assert params["inputMint"] == USDC_MINT
         assert params["outputMint"] == snapshot.token_address
         assert params["amount"] == "6000000"
-        return httpx.Response(
-            200,
-            json=_quote_payload(
-                input_mint=USDC_MINT,
-                output_mint=snapshot.token_address,
-                amount_raw=6_000_000,
-                out_amount_raw=12_000_000_000,
-            ),
+        payload = _quote_payload(
+            input_mint=USDC_MINT,
+            output_mint=snapshot.token_address,
+            amount_raw=6_000_000,
+            out_amount_raw=11_988_000_000,
         )
+        payload.update(
+            {
+                "feeMint": USDC_MINT,
+                "platformFee": {"amount": "6000", "feeBps": 10, "feeMint": USDC_MINT},
+                "signatureFeeLamports": 5000,
+                "prioritizationFeeLamports": 25000,
+                "rentFeeLamports": 0,
+                "gasless": False,
+                "transaction": None,
+            }
+        )
+        return httpx.Response(200, json=payload)
 
     config.live_paper.enabled = True
     config.quote.enabled = True
@@ -464,10 +632,11 @@ def test_live_paper_buy_uses_quote_derived_price_and_reconciles(config, snapshot
     assert order["quote_source"] == QUOTE_PROVIDER_LABEL
     assert order["quote_status"] == "QUOTED"
     assert order["signal_key"]
-    assert order["quote_price_usd"] == pytest.approx(0.0005, abs=1e-10)
+    expected_quote_price = 6.0 / (11_988_000_000 / 1_000_000)
+    assert order["quote_price_usd"] == pytest.approx(expected_quote_price, abs=1e-10)
     assert order["quote_price_usd"] != pytest.approx(snapshot.fields["price_usd"].value, abs=1e-8)
     assert order["quote_observed_at"] == to_iso(FIXED_NOW)
-    assert order["fee_usd"] > 0
+    assert order["fee_usd"] == 0
     assert order["slippage_usd"] > 0
     assert order["effective_price_usd"] > order["quote_price_usd"]
     details = json.loads(order["details_json"])
@@ -481,17 +650,43 @@ def test_live_paper_buy_uses_quote_derived_price_and_reconciles(config, snapshot
     assert details["source_timestamps"]["snapshot_observed_at"] == to_iso(FIXED_NOW)
     assert details["quote"]["provider"] == QUOTE_PROVIDER_LABEL
     assert details["quote"]["status"] == "QUOTED"
-    assert details["quote"]["out_amount_raw"] == 12_000_000_000
+    assert details["quote"]["out_amount_raw"] == 11_988_000_000
     assert details["quote"]["price_impact_pct"] == pytest.approx(-0.1)
     assert details["quote"]["fee_bps"] == 10
+    assert details["quote"]["fee_mint"] == USDC_MINT
+    assert details["quote"]["platform_fee_amount_raw"] == 6000
+    assert details["quote"]["platform_fee_mint"] == USDC_MINT
+    assert details["quote"]["network_costs"]["reported_components_sum_lamports"] == 30_000
+    assert details["quote"]["network_costs"]["usd_value"] is None
+    assert details["quote"]["execution_status"] == "QUOTE_ONLY_NOT_EXECUTED"
+    assert details["fee_bps"] == 10
+    assert details["fee_model_source"] == "QUOTE_REPORTED_TOTAL_FEE_BPS_ESTIMATE"
+    assert details["fee_treatment"] == "EMBEDDED_IN_QUOTE_AMOUNT"
+    assert details["fee_applied"] is True
+    assert details["cost_scope"]["status"] == "PARTIAL_ESTIMATE_NOT_ALL_IN"
+    assert details["slippage_model"]["calibrated_against_fills"] is False
+    assert details["slippage_model"]["applied_bps"] == pytest.approx(details["slippage_bps"])
+    slip_model = details["slippage_model"]
+    assert slip_model["model"] == "CONFIGURED_DEMO_EXECUTION_BUFFER"
+    assert slip_model["base_bps"] == pytest.approx(config.paper.slippage_bps)
+    assert slip_model["latency_bps"] == pytest.approx(config.paper.latency_ms / 1000 * 5)
+    assert slip_model["liquidity_penalty_bps"] >= 0
+    assert slip_model["uncapped_total_bps"] == pytest.approx(
+        slip_model["base_bps"] + slip_model["latency_bps"] + slip_model["liquidity_penalty_bps"]
+    )
+    assert slip_model["applied_bps"] == pytest.approx(
+        min(slip_model["uncapped_total_bps"], slip_model["cap_bps"])
+    )
+    assert details["fee_basis_usd"] == pytest.approx(order["filled_notional_usd"])
     assert details["quote"]["not_executed"] is True
+    assert paper.get_portfolio()["cash_balance_usd"] == pytest.approx(24.0)
     serialized_details = json.dumps(details)
     assert "api.jup.ag" not in serialized_details
     assert "https://" not in serialized_details
     trade = db.fetchone("SELECT * FROM trades WHERE id = ?", (result.trade_id,))
     assert trade["status"] == "OPEN"
     assert trade["execution_label"] == "SIMULATED_PAPER"
-    assert trade["entry_quote_price_usd"] == pytest.approx(0.0005, abs=1e-10)
+    assert trade["entry_quote_price_usd"] == pytest.approx(expected_quote_price, abs=1e-10)
     position = paper.get_open_position()["position"]
     assert position["execution_label"] == "SIMULATED_PAPER"
     ledger = db.fetchall("SELECT * FROM ledger ORDER BY id ASC")
@@ -506,6 +701,100 @@ def test_live_paper_buy_uses_quote_derived_price_and_reconciles(config, snapshot
     equity = paper.mark_equity(FIXED_NOW, None)
     assert equity["simulated"] is True
     assert equity["pnl_label"] == "SIMULATED_PAPER_PNL"
+
+
+def test_live_paper_missing_quote_fee_uses_labeled_demo_fallback(config, snapshots):
+    snapshot = _good_live_snapshot(snapshots)
+    config.live_paper.enabled = True
+    config.quote.enabled = True
+    source = _FixtureQuoteSource([FIXED_NOW], fee_bps=None)
+    db = Database(":memory:")
+    paper = PaperEngine(db, config, quote_source=source, require_live_quotes=True)
+    paper.ensure_portfolio(FIXED_NOW)
+
+    result = paper.execute_buy(
+        snapshot=snapshot,
+        now=FIXED_NOW,
+        requested_notional_usd=6.0,
+        reason="TEST_QUOTE_FEE_FALLBACK",
+        snapshot_id=13,
+        assessment_id=14,
+    )
+
+    assert result.ok is True
+    order = db.fetchone("SELECT * FROM orders WHERE id = ?", (result.order_id,))
+    details = json.loads(order["details_json"])
+    assert details["quote"]["fee_bps"] is None
+    assert details["fee_bps"] == config.paper.taker_fee_bps
+    assert details["fee_model_source"] == "CONFIGURED_DEMO_FALLBACK"
+    assert details["fee_treatment"] == "CONFIGURED_FEE_FALLBACK_ADDITIONAL"
+    assert "possible overlap" in details["fee_model_note"]
+    assert order["fee_usd"] == pytest.approx(
+        order["filled_notional_usd"] * config.paper.taker_fee_bps / 10_000
+    )
+    assert paper.reconcile()["ok"] is True
+
+
+def test_live_paper_invalid_quote_fee_blocks_without_accounting_changes(config, snapshots):
+    snapshot = _good_live_snapshot(snapshots)
+    config.live_paper.enabled = True
+    config.quote.enabled = True
+    source = _FixtureQuoteSource([FIXED_NOW], fee_bps=10_001)
+    db = Database(":memory:")
+    paper = PaperEngine(db, config, quote_source=source, require_live_quotes=True)
+    paper.ensure_portfolio(FIXED_NOW)
+
+    result = paper.execute_buy(
+        snapshot=snapshot,
+        now=FIXED_NOW,
+        requested_notional_usd=6.0,
+        reason="TEST_INVALID_QUOTE_FEE",
+        snapshot_id=15,
+        assessment_id=16,
+    )
+
+    assert result.ok is False
+    assert result.status == "BLOCKED"
+    assert result.reason == "ENTRY_QUOTE_UNAVAILABLE"
+    order = db.fetchone("SELECT * FROM orders WHERE id = ?", (result.order_id,))
+    details = json.loads(order["details_json"])
+    assert details["quote"]["reason"] == "QUOTE_INVALID_FEE_BPS"
+    assert order["filled_notional_usd"] == 0.0
+    assert paper.get_portfolio()["cash_balance_usd"] == pytest.approx(30.0)
+    assert db.fetchone("SELECT COUNT(*) AS c FROM trades")["c"] == 0
+    assert db.fetchone("SELECT COUNT(*) AS c FROM positions")["c"] == 0
+    assert paper.reconcile()["ok"] is True
+
+
+def test_reconciliation_detects_mismatch_between_fee_rate_and_recorded_fee(config, snapshots):
+    snapshot = _good_live_snapshot(snapshots)
+    config.live_paper.enabled = True
+    config.quote.enabled = True
+    source = _FixtureQuoteSource([FIXED_NOW], fee_bps=None)
+    db = Database(":memory:")
+    paper = PaperEngine(db, config, quote_source=source, require_live_quotes=True)
+    paper.ensure_portfolio(FIXED_NOW)
+    buy = paper.execute_buy(
+        snapshot=snapshot,
+        now=FIXED_NOW,
+        requested_notional_usd=6.0,
+        reason="TEST_FEE_RECONCILIATION_GUARD",
+        snapshot_id=17,
+        assessment_id=18,
+    )
+    assert buy.ok is True
+    row = db.fetchone("SELECT details_json FROM orders WHERE id = ?", (buy.order_id,))
+    details = json.loads(row["details_json"])
+    details["fee_bps"] = int(config.paper.taker_fee_bps) + 1
+    with db.transaction(immediate=True) as conn:
+        conn.execute(
+            "UPDATE orders SET details_json = ? WHERE id = ?",
+            (json.dumps(details), buy.order_id),
+        )
+
+    report = paper.reconcile()
+    assert report["ok"] is False
+    assert f"ORDER_FEE_MODEL_MISMATCH_{buy.order_id}" in report["errors"]
 
 
 def test_live_paper_quote_unavailable_records_unfilled_unknown_and_is_idempotent(config, snapshots):
@@ -766,6 +1055,19 @@ def test_live_paper_sell_uses_quote_and_reconciles_exit(config, snapshots):
 
     exit_time = FIXED_NOW + timedelta(minutes=2)
     exit_snapshot = at(snapshot, exit_time, price=0.00035)
+    exit_context = paper.fetch_exit_quote(
+        now=exit_time,
+        snapshot=exit_snapshot,
+        position=paper.get_open_position()["position"],
+    )
+    assert exit_context["ok"] is True
+    view = paper.open_position_view(
+        exit_time,
+        latest_price=float(exit_context["price"]),
+        latest_liquidity=float(exit_context["liquidity"]),
+        estimated_exit_fee_bps=exit_context["quote"].fee_bps,
+        quote_observed_at=exit_context["observed_at"],
+    )
     sell = paper.close_position(
         now=exit_time,
         exit_reason="TEST_EXIT",
@@ -773,6 +1075,7 @@ def test_live_paper_sell_uses_quote_and_reconciles_exit(config, snapshots):
         snapshot_id=32,
         assessment_id=33,
         signal_reasons=["TEST_EXIT_REASON"],
+        exit_quote=exit_context,
     )
     assert sell.ok is True
     assert sell.status == "FILLED"
@@ -788,19 +1091,153 @@ def test_live_paper_sell_uses_quote_and_reconciles_exit(config, snapshots):
     assert order["reason"] == "TEST_EXIT"
     details = json.loads(order["details_json"])
     assert details["exit_reason"] == "TEST_EXIT"
+    assert details["fee_bps"] == 12
+    assert details["fee_model_source"] == "QUOTE_REPORTED_TOTAL_FEE_BPS_ESTIMATE"
+    assert details["fee_basis_usd"] == pytest.approx(order["filled_notional_usd"])
+    assert order["fee_usd"] == 0
+    assert details["fee_treatment"] == "EMBEDDED_IN_QUOTE_AMOUNT"
     assert details["signal"]["side"] == "SELL"
     assert details["signal"]["reasons"] == ["TEST_EXIT_REASON"]
     assert details["quote"]["status"] == "QUOTED"
     assert details["quote"]["price_impact_pct"] == pytest.approx(0.2)
+    assert details["cost_scope"]["status"] == "PARTIAL_ESTIMATE_NOT_ALL_IN"
+    assert details["slippage_model"]["calibrated_against_fills"] is False
+    assert details["slippage_model"]["applied_bps"] == pytest.approx(details["slippage_bps"])
     assert details["fill_result"] == "FILLED"
     assert details["simulated"] is True
     trade = db.fetchone("SELECT * FROM trades WHERE id = ?", (buy.trade_id,))
+    buy_order = db.fetchone("SELECT * FROM orders WHERE id = ?", (buy.order_id,))
     assert trade["status"] == "CLOSED"
     assert trade["exit_reason"] == "TEST_EXIT"
     assert trade["exit_quote_price_usd"] == pytest.approx(0.0006, abs=2e-9)
     assert trade["execution_label"] == "SIMULATED_PAPER"
+    assert trade["entry_fee_usd"] == 0
+    assert trade["exit_fee_usd"] == 0
+    assert buy_order["fee_usd"] == 0
+    assert view["fee_model_source"] == "QUOTE_REPORTED_TOTAL_FEE_BPS_ESTIMATE"
+    assert view["fee_treatment"] == "EMBEDDED_IN_QUOTE_AMOUNT"
+    assert view["estimated_exit_fee_bps"] == 12
+    assert view["estimated_exit_fee_usd"] == 0
+    assert view["cost_scope"]["network_costs"].endswith("USD value unavailable and excluded")
+    assert view["slippage_model"]["calibrated_against_fills"] is False
+    assert view["slippage_model"]["applied_bps"] == pytest.approx(view["estimated_exit_slippage_bps"])
+    assert view["net_unrealized_pnl_usd"] == pytest.approx(trade["realized_pnl_usd"], abs=1e-6)
+    assert trade["entry_slippage_usd"] > 0
+    assert trade["exit_slippage_usd"] > 0
+    assert trade["pnl_before_costs_usd"] > 0
+    assert trade["pnl_before_costs_usd"] == pytest.approx(
+        trade["realized_pnl_usd"] + trade["total_costs_usd"], abs=1e-7
+    )
+    assert trade["total_costs_usd"] == pytest.approx(
+        trade["entry_slippage_usd"] + trade["exit_slippage_usd"],
+        abs=1e-5,
+    )
+    portfolio = paper.get_portfolio()
+    assert portfolio["realized_pnl_usd"] == pytest.approx(trade["realized_pnl_usd"], abs=1e-7)
+    assert portfolio["cash_balance_usd"] == pytest.approx(30.0 + trade["realized_pnl_usd"], abs=1e-7)
+    ledger = db.fetchall("SELECT * FROM ledger ORDER BY id ASC")
+    assert len(ledger) == 5
+    assert ledger[-1]["balance_after_usd"] == pytest.approx(portfolio["cash_balance_usd"], abs=1e-7)
+    assert sum(row["cash_delta_usd"] for row in ledger) == pytest.approx(
+        portfolio["cash_balance_usd"], abs=1e-7
+    )
     assert paper.get_open_position() is None
-    assert paper.reconcile()["ok"] is True
+    reconciliation = paper.reconcile()
+    assert reconciliation["ok"] is True, reconciliation["errors"]
+
+
+@pytest.mark.parametrize(
+    ("side", "quote_problem", "expected_detail"),
+    [
+        ("BUY", "stale", "QUOTE_STALE"),
+        ("BUY", "missing", "QUOTE_TIMESTAMP_MISSING"),
+        ("BUY", "future", "QUOTE_TIMESTAMP_IN_FUTURE"),
+        ("BUY", "naive", "QUOTE_TIMESTAMP_INVALID"),
+        ("BUY", "invalid_output", "QUOTE_INVALID_RESPONSE"),
+        ("SELL", "stale", "QUOTE_STALE"),
+        ("SELL", "missing", "QUOTE_TIMESTAMP_MISSING"),
+        ("SELL", "future", "QUOTE_TIMESTAMP_IN_FUTURE"),
+        ("SELL", "naive", "QUOTE_TIMESTAMP_INVALID"),
+        ("SELL", "invalid_output", "QUOTE_INVALID_RESPONSE"),
+    ],
+)
+def test_live_paper_bad_quote_fails_closed_without_accounting_changes(
+    config, snapshots, side, quote_problem, expected_detail
+):
+    snapshot = _good_live_snapshot(snapshots)
+    config.live_paper.enabled = True
+    config.quote.enabled = True
+    config.quote.max_quote_age_seconds = 30
+    exit_time = FIXED_NOW + timedelta(minutes=2)
+    quote_now = FIXED_NOW if side == "BUY" else exit_time
+    bad_timestamp = {
+        "stale": quote_now - timedelta(seconds=31),
+        "missing": None,
+        "future": quote_now + timedelta(seconds=1),
+        "naive": quote_now.replace(tzinfo=None),
+        "invalid_output": quote_now,
+    }[quote_problem]
+    observed_times = [bad_timestamp] if side == "BUY" else [FIXED_NOW, bad_timestamp]
+    bad_index = 0 if side == "BUY" else 1
+    source = _FixtureQuoteSource(
+        observed_times,
+        invalid_output_indexes={bad_index} if quote_problem == "invalid_output" else (),
+    )
+    db = Database(":memory:")
+    paper = PaperEngine(db, config, quote_source=source, require_live_quotes=True)
+    paper.ensure_portfolio(FIXED_NOW)
+
+    if side == "SELL":
+        buy = paper.execute_buy(
+            snapshot=snapshot,
+            now=FIXED_NOW,
+            requested_notional_usd=6.0,
+            reason="TEST_ENTRY_BEFORE_BAD_EXIT_QUOTE",
+            snapshot_id=80,
+            assessment_id=81,
+        )
+        assert buy.ok is True
+
+    cash_before = paper.get_portfolio()["cash_balance_usd"]
+    ledger_before = db.fetchone("SELECT COUNT(*) AS c FROM ledger")["c"]
+    trades_before = db.fetchone("SELECT COUNT(*) AS c FROM trades")["c"]
+    position_before = paper.get_open_position()
+
+    if side == "BUY":
+        result = paper.execute_buy(
+            snapshot=snapshot,
+            now=FIXED_NOW,
+            requested_notional_usd=6.0,
+            reason="TEST_BAD_ENTRY_QUOTE",
+            snapshot_id=82,
+            assessment_id=83,
+        )
+        expected_reason = "ENTRY_QUOTE_UNAVAILABLE"
+    else:
+        result = paper.close_position(
+            now=exit_time,
+            exit_reason="TEST_BAD_EXIT_QUOTE",
+            snapshot=at(snapshot, exit_time, price=0.0006),
+            snapshot_id=84,
+            assessment_id=85,
+        )
+        expected_reason = "EXIT_QUOTE_UNAVAILABLE"
+
+    assert result.ok is False
+    assert result.status == "BLOCKED"
+    assert result.reason == expected_reason
+    order = db.fetchone("SELECT * FROM orders WHERE id = ?", (result.order_id,))
+    assert order["status"] == "BLOCKED"
+    assert order["filled_notional_usd"] in (None, 0.0)
+    details = json.loads(order["details_json"])
+    detail = details["quote"].get("reason") or details.get("quote_error") or details.get("detail")
+    assert detail == expected_detail
+    assert paper.get_portfolio()["cash_balance_usd"] == pytest.approx(cash_before)
+    assert db.fetchone("SELECT COUNT(*) AS c FROM ledger")["c"] == ledger_before
+    assert db.fetchone("SELECT COUNT(*) AS c FROM trades")["c"] == trades_before
+    assert paper.get_open_position() == position_before
+    reconciliation = paper.reconcile()
+    assert reconciliation["ok"] is True, reconciliation["errors"]
 
 
 @pytest.mark.parametrize(
@@ -1006,6 +1443,94 @@ def test_scanner_live_paper_wires_optional_quote_source_and_equity_mark(config, 
     assert marks
     assert marks[-1]["execution_label"] == "SIMULATED_PAPER"
     assert paper.reconcile()["ok"] is True
+
+
+def test_scanner_end_to_end_mock_quote_buy_stop_sell_and_pnl_reconcile(config, snapshots):
+    snapshot = _good_live_snapshot(snapshots)
+    exit_time = FIXED_NOW + timedelta(seconds=30)
+    exit_snapshot = at(
+        snapshot,
+        exit_time,
+        price=float(snapshot.fields["price_usd"].value) * 0.8,
+    )
+    exit_snapshot.fields["buys_24h"].value = 0
+    exit_snapshot.fields["sells_24h"].value = 100
+    requests: list[httpx.Request] = []
+
+    def quote_handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        params = dict(request.url.params)
+        amount_raw = int(params["amount"])
+        if params["inputMint"] == USDC_MINT:
+            assert params["outputMint"] == snapshot.token_address
+            out_amount_raw = amount_raw * 2_000_000
+            fee_bps = 10
+            impact = -0.1
+        else:
+            assert params["inputMint"] == snapshot.token_address
+            assert params["outputMint"] == USDC_MINT
+            out_amount_raw = max(1, int(Decimal(amount_raw) * Decimal("0.0000004")))
+            fee_bps = 12
+            impact = 0.2
+        return httpx.Response(
+            200,
+            json=_quote_payload(
+                input_mint=params["inputMint"],
+                output_mint=params["outputMint"],
+                amount_raw=amount_raw,
+                out_amount_raw=out_amount_raw,
+                price_impact=impact,
+                fee_bps=fee_bps,
+                request_id=f"round-trip-{len(requests)}",
+            ),
+        )
+
+    config.live_paper.enabled = True
+    config.quote.enabled = True
+    quote_provider = _quote_provider(config, quote_handler)
+    db = Database(":memory:")
+    paper = PaperEngine(db, config, quote_source=quote_provider, require_live_quotes=True)
+    paper.ensure_portfolio(FIXED_NOW)
+    market_provider = _SingleSnapshotProvider([snapshot], synthetic=False)
+    scanner = Scanner(
+        db=db,
+        config=config,
+        provider=market_provider,
+        risk=RiskEngine(config),
+        paper=paper,
+    )
+
+    import asyncio
+
+    entry_scan = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    assert entry_scan.passed == 1
+    assert paper.get_open_position() is not None
+    assert len(requests) == 1
+
+    market_provider.snapshots = [exit_snapshot]
+    exit_scan = asyncio.run(scanner.run_scan(now=exit_time))
+    orders = db.fetchall("SELECT * FROM orders ORDER BY id ASC")
+    assert len(orders) == 2
+    assert [(row["side"], row["status"], row["execution_label"]) for row in orders] == [
+        ("BUY", "FILLED", "SIMULATED_PAPER"),
+        ("SELL", "FILLED", "SIMULATED_PAPER"),
+    ]
+    assert orders[1]["reason"] == "STOP_LOSS"
+    assert len(requests) == 2
+    assert all(request.method == "GET" for request in requests)
+    assert all("taker" not in request.url.params for request in requests)
+    assert paper.get_open_position() is None
+
+    trade = db.fetchone("SELECT * FROM trades ORDER BY id DESC LIMIT 1")
+    assert trade["status"] == "CLOSED"
+    assert trade["execution_label"] == "SIMULATED_PAPER"
+    assert trade["realized_pnl_usd"] < 0
+    assert trade["pnl_before_costs_usd"] == pytest.approx(
+        trade["realized_pnl_usd"] + trade["total_costs_usd"], abs=1e-7
+    )
+    assert db.fetchone("SELECT COUNT(*) AS c FROM ledger")["c"] == 5
+    assert paper.reconcile()["ok"] is True
+    assert exit_scan.errors == []
 
 
 def test_no_passing_pools_records_zero_trades_with_reasons(config, snapshots):

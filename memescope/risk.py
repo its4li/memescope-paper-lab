@@ -521,6 +521,8 @@ class RiskEngine:
     def _unique_wallets(
         self, snapshot: TokenSnapshot, now: datetime, issues: dict[str, str]
     ) -> FactorBreakdown:
+        # This factor requires an address-level unique_wallets count. In particular,
+        # do not substitute a pool-level unique_traders_h24 provider aggregate.
         ok_u, unique_raw, u_issue = self._read(snapshot, "unique_wallets", now, critical=True, issues=issues)
         ok_b, buys_raw, b_issue = self._read(snapshot, "buys_24h", now, critical=True, issues=issues)
         ok_s, sells_raw, s_issue = self._read(snapshot, "sells_24h", now, critical=True, issues=issues)

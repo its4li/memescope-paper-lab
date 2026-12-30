@@ -50,6 +50,100 @@ def test_dashboard_scan_backtest_and_exports_are_auditable(config):
         assert dashboard["limits"]["min_score"] == 65.0
         assert "unvalidated" in dashboard["limits"]["notes"].lower()
 
+        readiness_response = client.get("/api/readiness")
+        assert readiness_response.status_code == 200
+        readiness = readiness_response.json()
+        assert readiness["status"] == "BLOCKED_ON_DATA"
+        assert readiness["ready_for_live_paper_entries"] is False
+        assert readiness["real_trading_enabled"] is False
+        assert readiness["birdeye_holder"]["configured_enabled"] is False
+        assert readiness["birdeye_holder"]["credential_configured"] is False
+        assert readiness["birdeye_holder"]["entitlement_status"] == "NOT_CONFIGURED_OPTIONAL"
+        assert "no request" in readiness["birdeye_holder"]["note"].lower()
+        solana_holder = readiness["solana_holder_rpc"]
+        assert solana_holder["configured_enabled"] is False
+        assert solana_holder["rpc_endpoint_configured"] is False
+        assert solana_holder["slot_policy"] == "EXACT_EQUAL_CONTEXT_SLOTS_ONLY"
+        assert solana_holder["raw_supply_reconciliation_required"] is True
+        assert solana_holder["max_mints_per_scan"] == 12
+        assert "rpc.example.invalid" not in json.dumps(readiness)
+        holder_rpc = readiness["top10_holder_source_assessment"]
+        assert holder_rpc["status"] == "OPT_IN_IMPLEMENTED_FAIL_CLOSED"
+        assert holder_rpc["method"] == "getProgramAccounts"
+        assert holder_rpc["supply_method"] == "getTokenSupply"
+        assert "minContextSlot" in holder_rpc["note"]
+        assert "UNKNOWN/HOLD" in holder_rpc["note"]
+        rugcheck = readiness["rugcheck_holder_source_assessment"]
+        assert rugcheck["status"] == "UNSUPPORTED_FAIL_CLOSED"
+        assert rugcheck["endpoint"] == "GET /v1/tokens/{mint}/report"
+        assert rugcheck["holder_basis"] == "top_20_token_accounts_with_owner"
+        assert "UNKNOWN/HOLD" in rugcheck["note"]
+        assert "Solana RPC" in rugcheck["viable_path"]
+        assert "Birdeye" in rugcheck["viable_path"]
+        lp_lock = readiness["lp_lock_source_assessment"]
+        assert lp_lock["status"] == "NO_SOURCE_MEETS_REQUIRED_CONTRACT"
+        assert lp_lock["raydium"]["reported_signal"] == "burnPercent"
+        assert lp_lock["raydium"]["declared_in_pool_info_openapi"] is False
+        assert lp_lock["raydium"]["per_record_slot_or_as_of"] is False
+        raydium_lock = lp_lock["raydium_lock_program"]
+        assert raydium_lock["program_id"] == "LockrWmn6K5twhz3y9w1dQERbmgSaRkfnTeTKbpofwE"
+        assert raydium_lock["idl_account"] == "HzLkUWn57cdtyQNQLJpyu2EPF8qQAiGt4iuiEo1XnEFK"
+        assert raydium_lock["on_chain_idl_fetch_documented"] is True
+        assert raydium_lock["idl_authority_independent_of_program_upgrade_authority"] is True
+        assert raydium_lock["on_chain_idl_verified_against_deployed_bytecode"] is False
+        assert lp_lock["raydium_lock_program"]["archived_idl_index_lists_lock"] is False
+        zero_supply = lp_lock["lp_mint_zero_supply_route"]
+        assert zero_supply["status"] == "REJECTED_AS_IRREVOCABLE_BURN_PROOF"
+        assert zero_supply["candidate_invariant"] == "pool_bound_lp_mint_raw_supply_equals_zero"
+        assert zero_supply["live_rpc_sample_performed"] is False
+        assert zero_supply["classes"]["raydium_amm_v4"]["source_commit"] == "4287e6fc88afa10554db0e1bfe61704a131b0f10"
+        assert zero_supply["classes"]["raydium_amm_v4"]["deposit_can_mint_lp"] is True
+        assert zero_supply["classes"]["raydium_cpmm"]["source_commit"] == "4de13496fb3d80a69265cc9765f497f13a877908"
+        assert zero_supply["classes"]["raydium_cpmm"]["pool_lp_supply_equals_mint_supply"] is False
+        assert zero_supply["classes"]["raydium_clmm_full_range"]["status"] == "NOT_APPLICABLE"
+        assert "mint_authority=None" in zero_supply["required_before_any_future_acceptance"][2]
+        meteora = lp_lock["meteora_dlmm"]
+        assert meteora["status"] == "PINNED_IDL_LAYOUT_ONLY_DEPLOYMENT_AND_COMPLETENESS_UNPROVEN"
+        assert meteora["program_id"] == "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"
+        assert meteora["idl_repository_commit"] == "da1ce975d018240c77516cfd4a3f050a94a8c20a"
+        assert meteora["idl_program_version"] == "0.13.1"
+        assert meteora["sdk_release"] == "1.9.16"
+        assert meteora["idl_sha256"] == "d624b991bf19d224073e3348743c55ce4eabe7df347119c51ef8d50ba3202ed7"
+        assert meteora["account_discriminators"]["PositionV2"] == [117, 176, 212, 199, 245, 180, 133, 182]
+        assert meteora["account_discriminators"]["BinArray"] == [92, 142, 92, 220, 5, 148, 70, 181]
+        assert meteora["layout_facts"]["legacy_Position_type_in_pinned_idl"] is False
+        assert meteora["layout_facts"]["documented_bin_array_versions"] == ["V0", "V1", "V2"]
+        assert meteora["get_program_accounts_has_pagination_or_completeness_marker"] is False
+        assert meteora["deployed_program_version_verified"] is False
+        assert meteora["documented_pool_wide_positions_api"] is False
+        assert "UNKNOWN/HOLD" in lp_lock["note"]
+        unique_wallets = readiness["unique_wallet_source_assessment"]
+        assert unique_wallets["status"] == "INSUFFICIENT_FAIL_CLOSED"
+        assert unique_wallets["geckoterminal"]["unpaginated_max_trades_in_24h"] == 300
+        assert unique_wallets["geckoterminal"]["actor_field_semantics"] == "transaction_sender_not_verified_end_user_wallet"
+        signature_indexer = unique_wallets["signature_indexer"]
+        assert signature_indexer["status"] == "BLOCKED_ON_HISTORY_COMPLETENESS_AND_ACTOR_DECODE"
+        assert signature_indexer["signature_page_max"] == 1000
+        assert signature_indexer["documented_history_completeness_guarantee"] is False
+        assert signature_indexer["standard_completeness_or_truncation_marker"] is False
+        assert signature_indexer["block_time_nullable"] is True
+        assert signature_indexer["transaction_response_can_be_null"] is True
+        assert signature_indexer["transaction_meta_can_be_null"] is True
+        assert signature_indexer["actual_dex_actor_decode_implemented"] is False
+        wash = readiness["wash_trade_source_assessment"]
+        assert wash["status"] == "HEURISTIC_INPUT_UNAVAILABLE_FAIL_CLOSED"
+        assert wash["proof_claimed"] is False
+        assert "UNKNOWN/HOLD" in wash["note"]
+        assert "CRITICAL_FIELD_MISSING:top10_holder_pct" in readiness["blockers"]
+        assert "CRITICAL_FIELD_MISSING:lp_lock_verifiable" in readiness["blockers"]
+        assert "CRITICAL_FIELD_MISSING:unique_wallets" in readiness["blockers"]
+        assert "CRITICAL_FIELD_MISSING:wash_trade_repeat_ratio" in readiness["blockers"]
+        assert not any(item.startswith("BIRDEYE_") for item in readiness["blockers"])
+        assert "LIVE_PAPER_MODE_DISABLED" in readiness["blockers"]
+        assert "REQUIRED_LIVE_QUOTES_DISABLED" in readiness["blockers"]
+        assert "NO_PAPER_BUY_CANDIDATE_IN_LATEST_SCAN" in readiness["blockers"]
+        assert "api_key" not in json.dumps(readiness).lower()
+
         tokens = client.get("/api/tokens?limit=50").json()
         assert tokens["count"] == 9
         assert tokens["synthetic"] is True

@@ -466,6 +466,12 @@ def test_baseline_uses_complete_observed_candles_after_local_discovery_only(conf
     assert "MISSING_OR_INCOMPLETE_BASELINE_DATA_FOR_POOLS" in comparison["reasons"]
     assert comparison["cost_assumption"]["round_trip_fee_bps"] == 200.0
     assert comparison["cost_assumption"]["round_trip_slippage_bps"] == 150.0
+    assert comparison["cost_assumption"]["model"] == "CONFIGURED_DEMO_BASELINE_COST_ASSUMPTION"
+    assert comparison["cost_assumption"]["calibrated_against_fills"] is False
+    assert comparison["cost_assumption"]["cost_scope"] == "PARTIAL_ESTIMATE_NOT_ALL_IN"
+    assert comparison["cost_assumption"]["network_fee_usd"] is None
+    assert comparison["cost_assumption"]["network_fee_treatment"] == "UNKNOWN_NOT_INCLUDED_NO_SOL_USD_CONVERSION_OR_SETTLEMENT"
+    assert comparison["cost_assumption"]["real_fill_reconciliation"] == "UNAVAILABLE_NO_EXECUTED_FILLS_IN_PAPER_MODE"
     pools = {pool["pool_address"]: pool for pool in baseline["pools"]}
     cost = (2 * 100.0 + 2 * 75.0) / 10000.0
     assert pools["pool1"]["pre_eligible_candles_excluded"] == 1

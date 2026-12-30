@@ -611,8 +611,8 @@ class GeckoTerminalReadOnlyProvider:
                     unique_traders,
                     note=(
                         "GeckoTerminal transactions.h24.unique_traders; a single-pool "
-                        "24h trader count, not a cross-pool unique-wallet total and not "
-                        "proof of wash trading."
+                        "24h trader count, not an address-level unique_wallets count, "
+                        "not a cross-pool unique-wallet total, and not proof of wash trading."
                     ),
                 )
         if base_decimals is not None:

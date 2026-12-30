@@ -801,3 +801,85 @@ def test_smoke_path_bearing_rpc_endpoint_never_persisted_or_logged(config, tmp_p
     assert payload["raw"]["authority_evidence"]["source"] == "configured_rpc"
     assert payload["fields"]["mint_authority"]["endpoint"] == "configured_rpc"
     assert payload["raw"]["authority_evidence"]["status"] == "VERIFIED"
+
+
+
+def _run_bounded_collector_with_statuses(statuses):
+    from types import SimpleNamespace
+
+    class StubScanner:
+        provider = SimpleNamespace(synthetic=False, name="geckoterminal")
+
+        def __init__(self, outcomes):
+            self.outcomes = iter(outcomes)
+
+        async def run_scan(self, *, trigger, now):
+            return next(self.outcomes)
+
+    outcomes = [
+        SimpleNamespace(
+            scan_id=f"scan-{index}",
+            status=status,
+            synthetic=False,
+            provider="geckoterminal",
+            started_at=FIXED_NOW,
+            finished_at=FIXED_NOW,
+            tokens_seen=0,
+            passed=0,
+            held=0,
+            rejected=0,
+            errors=errors,
+            paper_results=[],
+            coverage={},
+        )
+        for index, (status, errors) in enumerate(statuses)
+    ]
+    collector = BoundedCollector(
+        scanner=StubScanner(outcomes),
+        max_scans=len(outcomes),
+        interval_seconds=0,
+        now_fn=lambda: FIXED_NOW,
+    )
+    return asyncio.run(collector.run())
+
+
+def test_bounded_collection_reports_partial_without_counting_it_as_an_error():
+    from memescope.collect import _collection_exit_code
+
+    result = _run_bounded_collector_with_statuses([("COMPLETED_PARTIAL", [])])
+
+    assert result["scans_completed"] == 0
+    assert result["scans_partial"] == 1
+    assert result["scans_with_errors"] == 0
+    assert result["scans_failed"] == 0
+    assert _collection_exit_code(result) == 1
+
+
+def test_bounded_collection_partial_errors_and_failure_are_not_hidden_by_clean_scan():
+    from memescope.collect import _collection_exit_code
+
+    result = _run_bounded_collector_with_statuses(
+        [
+            ("COMPLETED", []),
+            ("COMPLETED_PARTIAL_WITH_ERRORS", ["invalid pool data"]),
+            ("FAILED", ["provider request failed"]),
+        ]
+    )
+
+    assert result["scans_completed"] == 1
+    assert result["scans_partial"] == 1
+    assert result["scans_with_errors"] == 2
+    assert result["scans_failed"] == 1
+    assert _collection_exit_code(result) == 1
+
+
+def test_bounded_collection_clean_scans_return_success():
+    from memescope.collect import _collection_exit_code
+
+    result = _run_bounded_collector_with_statuses([("COMPLETED", []), ("COMPLETED", [])])
+
+    assert result["scans_completed"] == 2
+    assert result["scans_partial"] == 0
+    assert result["scans_with_errors"] == 0
+    assert result["scans_failed"] == 0
+    assert _collection_exit_code(result) == 0

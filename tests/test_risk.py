@@ -77,6 +77,21 @@ def test_every_missing_critical_field_fails_closed(engine, good, field_name):
     assert "CRITICAL_FIELD_UNKNOWN" in decision.reasons
 
 
+def test_pool_trader_aggregate_does_not_satisfy_unique_wallets_risk_input(engine, good):
+    snapshot = clone(good)
+    trader_field = snapshot.fields.pop("unique_wallets")
+    snapshot.fields["unique_traders_h24"] = trader_field.model_copy(update={"value": 37})
+
+    decision = engine.assess(snapshot, FIXED_NOW)
+    wallet_factor = next(item for item in decision.breakdown if item.factor == "unique_wallets")
+
+    assert snapshot.fields["unique_traders_h24"].verified is True
+    assert decision.label == "HOLD_INSUFFICIENT_DATA"
+    assert wallet_factor.status == "UNKNOWN"
+    assert "UNIQUE_WALLETS_MISSING" in wallet_factor.reasons
+    assert "unique_wallets" in decision.missing_critical
+
+
 def test_unverified_critical_field_never_passes(engine, good):
     snapshot = clone(good)
     snapshot.fields["price_usd"].verified = False

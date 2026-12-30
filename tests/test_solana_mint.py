@@ -55,6 +55,27 @@ def mint_account_bytes(
     )
 
 
+def token2022_mint_account_bytes(
+    *,
+    extensions: tuple[tuple[int, bytes], ...] = (),
+    mint_authority: bytes | None = None,
+    freeze_authority: bytes | None = None,
+) -> bytes:
+    raw = bytearray(
+        mint_account_bytes(
+            mint_authority=mint_authority,
+            freeze_authority=freeze_authority,
+        )
+    )
+    raw.extend(b"\x00" * (165 - len(raw)))
+    raw.append(1)  # Token-2022 AccountType::Mint
+    for extension_type_id, value in extensions:
+        raw.extend(int(extension_type_id).to_bytes(2, "little"))
+        raw.extend(len(value).to_bytes(2, "little"))
+        raw.extend(value)
+    return bytes(raw)
+
+
 def rpc_account_response(
     account_data: bytes,
     *,
@@ -133,16 +154,100 @@ def test_parse_spl_mint_account_authority_states_and_layout():
     assert revoked.freeze_authority == base58_encode(freeze_key)
 
     token2022_base = parse_spl_mint_account(
-        mint_account_bytes(mint_authority=None, freeze_authority=None),
-        TOKEN_2022_PROGRAM_ID,
+        mint_account_bytes(mint_authority=None, freeze_authority=None), TOKEN_2022_PROGRAM_ID
     )
     assert token2022_base.has_unreviewed_extensions is False
     token2022_ext = parse_spl_mint_account(
-        mint_account_bytes(mint_authority=mint_key, freeze_authority=None, extra=b"\x01\x02\x03"),
+        token2022_mint_account_bytes(
+            mint_authority=mint_key,
+            extensions=((12, b"\x42" * 32),),
+        ),
         TOKEN_2022_PROGRAM_ID,
     )
     assert token2022_ext.has_unreviewed_extensions is True
-    assert token2022_ext.extension_bytes == 3
+    assert token2022_ext.extension_type_ids == (12,)
+    assert token2022_ext.extension_types == ("PermanentDelegate",)
+    assert token2022_ext.extension_bytes > 3
+
+
+def test_token2022_metadata_extensions_allowlist_is_scoped_to_base_authorities():
+    pointer = bytes(range(1, 65))
+    token_metadata = b"metadata fixture; values intentionally not decoded"
+    both = parse_spl_mint_account(
+        token2022_mint_account_bytes(extensions=((18, pointer), (19, token_metadata))),
+        TOKEN_2022_PROGRAM_ID,
+    )
+    assert both.extension_type_ids == (18, 19)
+    assert both.extension_types == ("MetadataPointer", "TokenMetadata")
+    assert both.has_unreviewed_extensions is False
+
+    pointer_only = parse_spl_mint_account(
+        token2022_mint_account_bytes(extensions=((18, pointer),)),
+        TOKEN_2022_PROGRAM_ID,
+    )
+    assert pointer_only.has_unreviewed_extensions is False
+
+    metadata_without_pointer = parse_spl_mint_account(
+        token2022_mint_account_bytes(extensions=((19, token_metadata),)),
+        TOKEN_2022_PROGRAM_ID,
+    )
+    assert metadata_without_pointer.has_unreviewed_extensions is True
+
+    mixed_with_permanent_delegate = parse_spl_mint_account(
+        token2022_mint_account_bytes(
+            extensions=((18, pointer), (19, token_metadata), (12, b"D" * 32))
+        ),
+        TOKEN_2022_PROGRAM_ID,
+    )
+    assert mixed_with_permanent_delegate.has_unreviewed_extensions is True
+
+
+def test_token2022_unknown_extension_type_is_reported_but_not_trusted():
+    parsed = parse_spl_mint_account(
+        token2022_mint_account_bytes(extensions=((65000, b"opaque"),)),
+        TOKEN_2022_PROGRAM_ID,
+    )
+    assert parsed.extension_type_ids == (65000,)
+    assert parsed.extension_types == ("UNKNOWN_EXTENSION_65000",)
+    assert parsed.has_unreviewed_extensions is True
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        (mint_account_bytes(extra=b"\x01"), "TOKEN_2022_EXTENSIONS_MISSING_ACCOUNT_TYPE"),
+        (
+            token2022_mint_account_bytes(extensions=((2, b"x"),)),
+            "TOKEN_2022_NON_MINT_EXTENSION:2",
+        ),
+        (
+            token2022_mint_account_bytes(extensions=((12, b"a"), (12, b"b"))),
+            "TOKEN_2022_DUPLICATE_EXTENSION_TYPE:12",
+        ),
+        (
+            token2022_mint_account_bytes(extensions=((18, b"short"),)),
+            "TOKEN_2022_INVALID_METADATA_POINTER_LENGTH",
+        ),
+        (
+            token2022_mint_account_bytes(extensions=((19, b""),)),
+            "TOKEN_2022_INVALID_TOKEN_METADATA_LENGTH",
+        ),
+    ],
+)
+def test_token2022_rejects_invalid_or_non_mint_extension_layout(data, message):
+    with pytest.raises(MintAccountParseError, match=message):
+        parse_spl_mint_account(data, TOKEN_2022_PROGRAM_ID)
+
+
+def test_token2022_rejects_wrong_account_type_and_truncated_tlv():
+    wrong_type = bytearray(token2022_mint_account_bytes())
+    wrong_type[165] = 2
+    with pytest.raises(MintAccountParseError, match="TOKEN_2022_INVALID_ACCOUNT_TYPE:2"):
+        parse_spl_mint_account(bytes(wrong_type), TOKEN_2022_PROGRAM_ID)
+
+    truncated = token2022_mint_account_bytes() + b"\x0c\x00\x20\x00\x01"
+    with pytest.raises(MintAccountParseError, match="TOKEN_2022_TRUNCATED_TLV_VALUE"):
+        parse_spl_mint_account(truncated, TOKEN_2022_PROGRAM_ID)
 
 
 @pytest.mark.parametrize(
@@ -210,7 +315,7 @@ def test_rpc_get_account_info_is_single_readonly_request_without_auth():
         body = json.loads(request.content.decode("utf-8"))
         assert body["method"] == "getAccountInfo"
         assert body["params"][0] == "MintAddress111111111111111111111111111111111"
-        assert body["params"][1] == {"encoding": "base64"}
+        assert body["params"][1] == {"encoding": "base64", "commitment": "finalized"}
         return httpx.Response(200, json=rpc_account_response(account_data))
 
     source = SolanaRpcGetAccountInfoSource(
@@ -763,6 +868,64 @@ def test_fresh_snapshot_wires_verified_spl_authorities_with_provenance(config):
     assert paper.get_open_position() is not None
 
 
+def test_authority_persistence_failure_does_not_feed_risk_decision(config, monkeypatch):
+    from contextlib import contextmanager
+    import sqlite3
+
+    snapshot = _good_without_authorities()
+    provider = _FixtureRefreshProvider(
+        [ProviderBatch(snapshots=[snapshot], errors=[], source="fixture", synthetic=True, requests_used=1)],
+        [],
+    )
+    data = mint_account_bytes(mint_authority=None, freeze_authority=None)
+    source = _FakeMintSource(
+        lambda address, now: {
+            "owner_program": SPL_TOKEN_PROGRAM_ID,
+            "data": data,
+            "slot": 777,
+        }
+    )
+    db, paper, scanner = _build_scanner(config, provider, source)
+    original_transaction = db.transaction
+
+    class FailingConnection:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def execute(self, sql, params=()):
+            if "UPDATE snapshots SET payload_json = ?" in sql:
+                raise sqlite3.OperationalError("injected evidence persistence failure")
+            return self.connection.execute(sql, params)
+
+    @contextmanager
+    def fail_evidence_update(immediate=False):
+        with original_transaction(immediate=immediate) as connection:
+            yield FailingConnection(connection)
+
+    monkeypatch.setattr(db, "transaction", fail_evidence_update)
+    assessed = []
+    original_assess = scanner.risk.assess
+
+    def capture_assessment(snapshot, now, **kwargs):
+        assessed.append(snapshot.model_copy(deep=True))
+        return original_assess(snapshot, now, **kwargs)
+
+    monkeypatch.setattr(scanner.risk, "assess", capture_assessment)
+    outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+
+    assert "AUTHORITY_EVIDENCE_PERSIST_FAILED" in outcome.errors
+    assert assessed and "mint_authority" not in assessed[0].fields
+    assert "freeze_authority" not in assessed[0].fields
+    row = db.fetchone("SELECT payload_json FROM snapshots ORDER BY id DESC LIMIT 1")
+    stored = TokenSnapshot.model_validate(json.loads(row["payload_json"]))
+    assert "authority_evidence" not in stored.raw
+    assert "mint_authority" not in stored.fields
+    assert outcome.held == 1
+    assert paper.get_open_position() is None
+    assert db.fetchone("SELECT COUNT(*) AS c FROM trades")["c"] == 0
+    assert paper.reconcile()["ok"] is True
+
+
 def test_fresh_snapshot_rpc_error_stays_hold_without_paper_position(config):
     snapshot = _good_without_authorities()
     provider = _FixtureRefreshProvider(
@@ -796,10 +959,10 @@ def test_token2022_unreviewed_extension_remains_hold_and_names_extension(config)
         [ProviderBatch(snapshots=[snapshot], errors=[], source="fixture", synthetic=True, requests_used=1)],
         [],
     )
-    data = mint_account_bytes(
+    data = token2022_mint_account_bytes(
         mint_authority=None,
         freeze_authority=None,
-        extra=b"\x01\x02\x03\x04",
+        extensions=((12, b"\x42" * 32),),
     )
     source = _FakeMintSource(
         lambda address, now: {
@@ -819,12 +982,59 @@ def test_token2022_unreviewed_extension_remains_hold_and_names_extension(config)
     assert stored.fields["freeze_authority"].verified is False
     assert stored.raw["authority_evidence"]["status"] == "UNVERIFIED_TOKEN_2022_EXTENSION"
     assert stored.raw["authority_evidence"]["has_unreviewed_extensions"] is True
+    assert stored.raw["authority_evidence"]["extension_type_ids"] == [12]
+    assert stored.raw["authority_evidence"]["extension_types"] == ["PermanentDelegate"]
     assert "TOKEN_2022_UNREVIEWED_TLV_EXTENSION" in stored.fields["mint_authority"].note
     assessment = db.fetchone("SELECT label, reasons_json FROM assessments")
     reasons = json.loads(assessment["reasons_json"])
     assert assessment["label"] == "HOLD_INSUFFICIENT_DATA"
     assert "MINT_AUTHORITY_UNVERIFIED" in reasons
     assert paper.get_open_position() is None
+
+
+def test_token2022_metadata_extensions_verify_base_authorities_only(config):
+    snapshot = _good_without_authorities()
+    provider = _FixtureRefreshProvider(
+        [ProviderBatch(snapshots=[snapshot], errors=[], source="fixture", synthetic=True, requests_used=1)],
+        [],
+    )
+    data = token2022_mint_account_bytes(
+        mint_authority=None,
+        freeze_authority=None,
+        extensions=((18, b"P" * 64), (19, b"metadata fixture; not decoded")),
+    )
+    source = _FakeMintSource(
+        lambda address, now: {
+            "owner_program": TOKEN_2022_PROGRAM_ID,
+            "data": data,
+            "slot": 19,
+        }
+    )
+    db, paper, scanner = _build_scanner(config, provider, source)
+    outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    assert outcome.status == "COMPLETED"
+    assert outcome.passed == 1
+    assert len(source.calls) == 1
+    row = db.fetchone("SELECT payload_json FROM snapshots ORDER BY id DESC LIMIT 1")
+    stored = TokenSnapshot.model_validate(json.loads(row["payload_json"]))
+    assert stored.fields["mint_authority"].value == "revoked"
+    assert stored.fields["freeze_authority"].value == "revoked"
+    assert stored.fields["mint_authority"].verified is True
+    assert stored.fields["freeze_authority"].verified is True
+    evidence = stored.raw["authority_evidence"]
+    assert evidence["status"] == "VERIFIED_MINT_FREEZE_WITH_METADATA_EXTENSIONS"
+    assert evidence["has_unreviewed_extensions"] is False
+    assert evidence["extension_type_ids"] == [18, 19]
+    assert evidence["extension_types"] == ["MetadataPointer", "TokenMetadata"]
+    assert evidence["authority_verification_scope"] == "MINT_FREEZE_ONLY"
+    assert evidence["metadata_extension_authorities_assessed"] is False
+    assert "METADATA_POINTER_AND_UPDATE_AUTHORITIES_NOT_ASSESSED" in stored.fields[
+        "mint_authority"
+    ].note
+    decision = db.fetchone("SELECT label, reasons_json FROM assessments ORDER BY id DESC LIMIT 1")
+    assert decision["label"] == "PAPER_BUY_CANDIDATE"
+    assert "AUTHORITIES_REVOKED" in json.loads(decision["reasons_json"])
+    assert paper.get_open_position() is not None
 
 
 def test_active_spl_authorities_reject_with_explicit_reason(config):

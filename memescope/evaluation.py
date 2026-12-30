@@ -95,12 +95,21 @@ def _finite_number(value: Any) -> float | None:
 
 def _baseline_cost_assumption(config: Config) -> dict[str, Any]:
     return {
+        "model": "CONFIGURED_DEMO_BASELINE_COST_ASSUMPTION",
+        "calibrated_against_fills": False,
+        "cost_scope": "PARTIAL_ESTIMATE_NOT_ALL_IN",
         "round_trip_fee_bps": 2 * float(config.paper.taker_fee_bps),
         "round_trip_slippage_bps": 2 * float(config.paper.slippage_bps),
         "round_trip_cost_fraction": (
             2 * float(config.paper.taker_fee_bps) + 2 * float(config.paper.slippage_bps)
         ) / 10000.0,
-        "baseline_note": "Simplified round-trip reduction on close marks; pool depth and intraperiod path are not modeled.",
+        "baseline_note": (
+            "Simplified fixed-bps round-trip reduction on retrospective close marks; pool depth, "
+            "quote-specific fee/slippage, and intraperiod path are not modeled."
+        ),
+        "network_fee_usd": None,
+        "network_fee_treatment": "UNKNOWN_NOT_INCLUDED_NO_SOL_USD_CONVERSION_OR_SETTLEMENT",
+        "real_fill_reconciliation": "UNAVAILABLE_NO_EXECUTED_FILLS_IN_PAPER_MODE",
         "strategy_note": (
             "Strategy per-pool returns use closed paper trades' realized_pnl_usd (already net of "
             "simulated fees and slippage) divided by sum(entry_notional_usd) inside the pool's eligible window."

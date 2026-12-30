@@ -4,6 +4,7 @@ import asyncio
 from datetime import timedelta
 
 import httpx
+import pytest
 
 from memescope.db import Database
 from memescope.models import to_iso
@@ -199,7 +200,7 @@ def test_geckoterminal_scan_persists_raw_first_seen_ohlcv_and_immutable_times(co
     assert db.fetchone("SELECT COUNT(*) AS c FROM assessments WHERE label = 'HOLD_INSUFFICIENT_DATA'")["c"] == 1
     assert db.fetchone("SELECT COUNT(*) AS c FROM provider_raw_responses")["c"] == 2
     assert db.fetchone("SELECT COUNT(*) AS c FROM ohlcv_candles")["c"] == 2
-    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] == 4  # conservative reserve incl. retries
+    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] == 2  # discovery + OHLCV actually used
 
     raw_rows = db.fetchall("SELECT * FROM provider_raw_responses ORDER BY id")
     assert [row["kind"] for row in raw_rows] == ["new_pools", "ohlcv"]
@@ -350,7 +351,7 @@ def test_default_twelve_cap_evaluates_twelve_and_queues_rest_without_loss(config
     assert db.fetchone("SELECT COUNT(*) AS c FROM assessments")["c"] == 12
     assert db.fetchone("SELECT COUNT(*) AS c FROM pool_discovery")["c"] == 20
     assert db.fetchone("SELECT COUNT(*) AS c FROM pool_evaluation_queue WHERE status = 'PENDING'")["c"] == 8
-    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] == 4
+    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] == 2
     assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] <= provider.max_requests_per_minute <= 5
     assert sum(path.endswith("/new_pools") for path in calls) == 1
     serialized = outcome.serializable()
@@ -515,7 +516,7 @@ def test_global_request_budget_covers_ohlcv_retries(config):
     assert outcome.coverage["evaluated"] == 20
     assert len(calls) == 3  # new_pools (1) + retried OHLCV (2)
     assert len(calls) <= provider.planned_requests <= provider.max_requests_per_minute <= 5
-    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] == 4
+    assert db.fetchone("SELECT COUNT(*) AS c FROM provider_requests")["c"] == 3
     limited = asyncio.run(scanner.run_scan(now=FIXED_NOW + timedelta(seconds=30)))
     assert limited.status == "FAILED"
     assert len(calls) == 3
@@ -1090,6 +1091,140 @@ def test_gecko_request_budget_counts_discovery_ohlcv_retries_and_pending_refresh
     assert second.coverage["refreshed_pool_ids"] == [f"solana:{pool_b_addr}"]
     assert paper.reconcile()["ok"] is True
 
+
+
+@pytest.mark.parametrize(
+    ("risk_impact", "expected_label", "expected_risk_impact", "entry_quote_expected"),
+    [
+        (2.5, "PAPER_BUY_CANDIDATE", 2.5, True),
+        (5.0, "REJECT", 5.0, False),
+        (-0.1, "PAPER_BUY_CANDIDATE", 0.0, True),
+        (None, "HOLD_INSUFFICIENT_DATA", None, False),
+    ],
+)
+def test_jupiter_price_impact_quote_feeds_risk_and_stays_paper_only(
+    config, risk_impact, expected_label, expected_risk_impact, entry_quote_expected
+):
+    import json
+
+    from memescope.config import QuoteConfig
+    from memescope.models import FieldValue
+    from memescope.providers.quote import ReadOnlyQuoteProvider, USDC_MINT
+
+    snapshot = _demo_snapshot("SYN-GOOD", FIXED_NOW).model_copy(deep=True)
+    snapshot.synthetic = False
+    snapshot.source = "fixture_live_market"
+    for value in snapshot.fields.values():
+        value.synthetic = False
+    snapshot.fields.pop("estimated_price_impact_pct", None)
+    snapshot.fields["base_token_decimals"] = FieldValue(
+        value=9,
+        observed_at=FIXED_NOW,
+        source="fixture_token_decimals",
+        synthetic=False,
+        verified=True,
+        chain=snapshot.chain,
+        token_address=snapshot.token_address,
+        pair_address=snapshot.pair_address,
+    )
+
+    class OneSnapshotProvider:
+        name = "fixture_live_market"
+        synthetic = False
+        planned_requests = 1
+
+        async def fetch(self, chain, limit, now):
+            return ProviderBatch(
+                snapshots=[snapshot.model_copy(deep=True)],
+                source=self.name,
+                synthetic=False,
+                requests_used=1,
+            )
+
+    calls: list[tuple[str, str, int]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        input_mint = request.url.params["inputMint"]
+        output_mint = request.url.params["outputMint"]
+        amount_raw = int(request.url.params["amount"])
+        calls.append((input_mint, output_mint, amount_raw))
+        is_risk_quote = amount_raw == 1_000_000_000
+        response = {
+            "inputMint": input_mint,
+            "outputMint": output_mint,
+            "inAmount": str(amount_raw),
+            "outAmount": str(amount_raw * 2000),
+            "feeBps": 10,
+            "requestId": f"impact-{len(calls)}",
+            "transaction": None,
+        }
+        if is_risk_quote and risk_impact is not None:
+            response["priceImpact"] = risk_impact
+        elif not is_risk_quote:
+            response["priceImpact"] = 0.1
+        return httpx.Response(200, json=response)
+
+    config.quote.enabled = True
+    config.live_paper.enabled = True
+    quote_source = ReadOnlyQuoteProvider(
+        QuoteConfig(enabled=True, min_interval_seconds=0.0),
+        transport=httpx.MockTransport(handler),
+        sleep_fn=lambda _delay: None,
+        time_fn=lambda: 1000.0,
+    )
+    db = Database(":memory:")
+    paper = PaperEngine(db, config, quote_source=quote_source, require_live_quotes=True)
+    paper.ensure_portfolio(FIXED_NOW)
+    scanner = Scanner(
+        db=db,
+        config=config,
+        provider=OneSnapshotProvider(),
+        risk=RiskEngine(config),
+        paper=paper,
+        quote_source=quote_source,
+    )
+
+    outcome = asyncio.run(scanner.run_scan(now=FIXED_NOW))
+    assert outcome.status == "COMPLETED"
+    snapshot_id = outcome.coverage["evaluated_decisions"][0]["snapshot_id"]
+    stored_snapshot = json.loads(
+        db.fetchone("SELECT payload_json FROM snapshots WHERE id = ?", (snapshot_id,))["payload_json"]
+    )
+    decision_row = db.fetchone("SELECT * FROM assessments WHERE snapshot_id = ?", (snapshot_id,))
+    assert decision_row["label"] == expected_label
+    quote_evidence = stored_snapshot["raw"]["risk_price_impact_quote"]
+    assert quote_evidence["risk_notional_usd"] == 1000.0
+
+    if expected_risk_impact is None:
+        assert "estimated_price_impact_pct" not in stored_snapshot["fields"]
+        assert quote_evidence["reason"] == "RISK_IMPACT_VALUE_MISSING"
+        assert outcome.held == 1
+    else:
+        field = stored_snapshot["fields"]["estimated_price_impact_pct"]
+        assert field["value"] == pytest.approx(expected_risk_impact)
+        assert field["verified"] is True
+        assert field["source"] == "readonly_quote_v2"
+        assert quote_evidence["risk_price_impact_pct"] == pytest.approx(expected_risk_impact)
+        assert quote_evidence["provider_price_impact_pct"] == pytest.approx(risk_impact)
+        breakdown = json.loads(decision_row["breakdown_json"])
+        depth = next(item for item in breakdown if item["factor"] == "pool_depth_impact")
+        assert depth["evidence"]["estimated_price_impact_pct"] == pytest.approx(
+            expected_risk_impact
+        )
+
+    expected_amounts = [1_000_000_000]
+    if entry_quote_expected:
+        expected_amounts.append(6_000_000)
+    assert [call[2] for call in calls] == expected_amounts
+    assert calls[0][0] == USDC_MINT
+    assert calls[0][1] == snapshot.token_address
+    if entry_quote_expected:
+        assert paper.get_open_position() is not None
+        assert db.fetchone("SELECT COUNT(*) AS c FROM trades")["c"] == 1
+    else:
+        assert paper.get_open_position() is None
+        assert db.fetchone("SELECT COUNT(*) AS c FROM trades")["c"] == 0
+    assert paper.reconcile()["ok"] is True
 
 
 def test_stale_refresh_cannot_open_paper_position(config):

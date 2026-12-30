@@ -19,6 +19,47 @@ SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 SUPPORTED_MINT_OWNERS = {SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID}
 SPL_MINT_ACCOUNT_SIZE = 82
+TOKEN_2022_BASE_ACCOUNT_SIZE = 165
+TOKEN_2022_ACCOUNT_TYPE_OFFSET = TOKEN_2022_BASE_ACCOUNT_SIZE
+TOKEN_2022_TLV_OFFSET = TOKEN_2022_BASE_ACCOUNT_SIZE + 1
+TOKEN_2022_MINT_ACCOUNT_TYPE = 1
+TOKEN_2022_EXTENSION_NAMES = {
+    1: "TransferFeeConfig",
+    2: "TransferFeeAmount",
+    3: "MintCloseAuthority",
+    4: "ConfidentialTransferMint",
+    5: "ConfidentialTransferAccount",
+    6: "DefaultAccountState",
+    7: "ImmutableOwner",
+    8: "MemoTransfer",
+    9: "NonTransferable",
+    10: "InterestBearingConfig",
+    11: "CpiGuard",
+    12: "PermanentDelegate",
+    13: "NonTransferableAccount",
+    14: "TransferHook",
+    15: "TransferHookAccount",
+    16: "ConfidentialTransferFeeConfig",
+    17: "ConfidentialTransferFeeAmount",
+    18: "MetadataPointer",
+    19: "TokenMetadata",
+    20: "GroupPointer",
+    21: "TokenGroup",
+    22: "GroupMemberPointer",
+    23: "TokenGroupMember",
+    24: "ConfidentialMintBurn",
+    25: "ScaledUiAmount",
+    26: "Pausable",
+    27: "PausableAccount",
+    28: "PermissionedBurn",
+}
+TOKEN_2022_MINT_EXTENSION_IDS = frozenset(
+    {1, 3, 4, 6, 9, 10, 12, 14, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 28}
+)
+# These metadata-only extensions have separate pointer/update authorities. This
+# allowlist is only for reading the base mint/freeze authority fields; it does
+# not assess metadata mutability or the metadata authority values themselves.
+TOKEN_2022_AUTHORITY_REVIEWED_EXTENSION_IDS = frozenset({18, 19})
 SAFE_RPC_ENDPOINT_LABEL = "configured_rpc"
 DEFAULT_RPC_SOURCE_NAME = SAFE_RPC_ENDPOINT_LABEL
 RPC_REQUEST_ID = 1
@@ -168,6 +209,8 @@ class ParsedMintAccount:
     is_initialized: bool
     has_unreviewed_extensions: bool
     extension_bytes: int
+    extension_type_ids: tuple[int, ...]
+    extension_types: tuple[str, ...]
     supply: int
     decimals: int
     account_data_sha256: str
@@ -191,6 +234,65 @@ def _parse_option_pubkey(raw: bytes, offset: int, label: str) -> str | None:
     return base58_encode(key_bytes)
 
 
+def _parse_token_2022_extension_types(raw: bytes) -> tuple[tuple[int, ...], tuple[str, ...]]:
+    """Read TLV type IDs only; extension values remain uninterpreted and untrusted."""
+
+    if len(raw) < TOKEN_2022_TLV_OFFSET:
+        raise MintAccountParseError("TOKEN_2022_EXTENSIONS_MISSING_ACCOUNT_TYPE")
+    if any(raw[SPL_MINT_ACCOUNT_SIZE:TOKEN_2022_ACCOUNT_TYPE_OFFSET]):
+        raise MintAccountParseError("TOKEN_2022_NONZERO_MINT_PADDING")
+    account_type = raw[TOKEN_2022_ACCOUNT_TYPE_OFFSET]
+    if account_type != TOKEN_2022_MINT_ACCOUNT_TYPE:
+        raise MintAccountParseError(f"TOKEN_2022_INVALID_ACCOUNT_TYPE:{account_type}")
+
+    tlv = raw[TOKEN_2022_TLV_OFFSET:]
+    ids: list[int] = []
+    names: list[str] = []
+    seen: set[int] = set()
+    offset = 0
+    while offset < len(tlv):
+        remaining = len(tlv) - offset
+        if remaining == 1:
+            if tlv[offset] == 0:
+                break
+            raise MintAccountParseError("TOKEN_2022_TRUNCATED_TLV_TYPE")
+        extension_type_id = int.from_bytes(tlv[offset : offset + 2], "little")
+        if extension_type_id == 0:
+            if any(tlv[offset:]):
+                raise MintAccountParseError("TOKEN_2022_INVALID_UNINITIALIZED_PADDING")
+            break
+        if remaining < 4:
+            raise MintAccountParseError("TOKEN_2022_TRUNCATED_TLV_HEADER")
+        if extension_type_id in seen:
+            raise MintAccountParseError(
+                f"TOKEN_2022_DUPLICATE_EXTENSION_TYPE:{extension_type_id}"
+            )
+        if (
+            extension_type_id in TOKEN_2022_EXTENSION_NAMES
+            and extension_type_id not in TOKEN_2022_MINT_EXTENSION_IDS
+        ):
+            raise MintAccountParseError(
+                f"TOKEN_2022_NON_MINT_EXTENSION:{extension_type_id}"
+            )
+        value_length = int.from_bytes(tlv[offset + 2 : offset + 4], "little")
+        value_end = offset + 4 + value_length
+        if value_end > len(tlv):
+            raise MintAccountParseError("TOKEN_2022_TRUNCATED_TLV_VALUE")
+        if extension_type_id == 18 and value_length != 64:
+            raise MintAccountParseError("TOKEN_2022_INVALID_METADATA_POINTER_LENGTH")
+        if extension_type_id == 19 and value_length == 0:
+            raise MintAccountParseError("TOKEN_2022_INVALID_TOKEN_METADATA_LENGTH")
+        seen.add(extension_type_id)
+        ids.append(extension_type_id)
+        names.append(
+            TOKEN_2022_EXTENSION_NAMES.get(
+                extension_type_id, f"UNKNOWN_EXTENSION_{extension_type_id}"
+            )
+        )
+        offset = value_end
+    return tuple(ids), tuple(names)
+
+
 def parse_spl_mint_account(data: bytes, owner_program: str) -> ParsedMintAccount:
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise MintAccountParseError("MINT_DATA_NOT_BYTES")
@@ -203,7 +305,18 @@ def parse_spl_mint_account(data: bytes, owner_program: str) -> ParsedMintAccount
     if owner == SPL_TOKEN_PROGRAM_ID and len(raw) != SPL_MINT_ACCOUNT_SIZE:
         raise MintAccountParseError("INVALID_SPL_MINT_ACCOUNT_LENGTH")
     extension_bytes = max(0, len(raw) - SPL_MINT_ACCOUNT_SIZE) if owner == TOKEN_2022_PROGRAM_ID else 0
-    has_unreviewed_extensions = extension_bytes > 0
+    extension_type_ids: tuple[int, ...] = ()
+    extension_types: tuple[str, ...] = ()
+    if extension_bytes > 0:
+        extension_type_ids, extension_types = _parse_token_2022_extension_types(raw)
+    has_unreviewed_extensions = bool(extension_bytes) and (
+        not extension_type_ids
+        or any(
+            extension_type_id not in TOKEN_2022_AUTHORITY_REVIEWED_EXTENSION_IDS
+            for extension_type_id in extension_type_ids
+        )
+        or (19 in extension_type_ids and 18 not in extension_type_ids)
+    )
     mint_authority = _parse_option_pubkey(raw, 0, "MINT_AUTHORITY")
     supply = int.from_bytes(raw[36:44], "little")
     decimals = raw[44]
@@ -218,6 +331,8 @@ def parse_spl_mint_account(data: bytes, owner_program: str) -> ParsedMintAccount
         is_initialized=bool(initialized_raw),
         has_unreviewed_extensions=has_unreviewed_extensions,
         extension_bytes=extension_bytes,
+        extension_type_ids=extension_type_ids,
+        extension_types=extension_types,
         supply=supply,
         decimals=decimals,
         account_data_sha256=hashlib.sha256(raw).hexdigest(),
@@ -325,7 +440,7 @@ class SolanaRpcGetAccountInfoSource:
             "jsonrpc": "2.0",
             "id": RPC_REQUEST_ID,
             "method": "getAccountInfo",
-            "params": [address, {"encoding": "base64"}],
+            "params": [address, {"encoding": "base64", "commitment": "finalized"}],
         }
         try:
             async with httpx.AsyncClient(**client_kwargs) as client:
@@ -460,10 +575,11 @@ def apply_mint_account_evidence(
     fetch: Any,
     now: datetime,
 ) -> TokenSnapshot:
-    """Attach verified/unverified SPL mint authority evidence to a snapshot.
+    """Attach verified/unverified SPL mint/freeze authority evidence to a snapshot.
 
-    RPC failures and unreviewed Token-2022 extensions remain UNKNOWN/HOLD:
-    existing authority fields are marked unverified rather than trusted.
+    RPC failures and unreviewed Token-2022 extensions remain UNKNOWN/HOLD.
+    MetadataPointer/TokenMetadata are allowlisted only for the base mint/freeze
+    fields; their own authorities and mutable metadata are not evaluated here.
     """
 
     observed_now = ensure_utc(now)
@@ -516,6 +632,8 @@ def apply_mint_account_evidence(
         "is_initialized": None,
         "has_unreviewed_extensions": None,
         "extension_bytes": None,
+        "extension_type_ids": None,
+        "extension_types": None,
         "verified": False,
     }
 
@@ -563,6 +681,9 @@ def apply_mint_account_evidence(
     elif not parsed.is_initialized:
         status = "UNINITIALIZED_MINT"
         verified = False
+    elif parsed.extension_type_ids:
+        status = "VERIFIED_MINT_FREEZE_WITH_METADATA_EXTENSIONS"
+        verified = True
     else:
         status = "VERIFIED"
         verified = True
@@ -575,6 +696,12 @@ def apply_mint_account_evidence(
             "is_initialized": parsed.is_initialized,
             "has_unreviewed_extensions": parsed.has_unreviewed_extensions,
             "extension_bytes": parsed.extension_bytes,
+            "extension_type_ids": list(parsed.extension_type_ids),
+            "extension_types": list(parsed.extension_types),
+            "authority_verification_scope": "MINT_FREEZE_ONLY",
+            "metadata_extension_authorities_assessed": False
+            if any(extension_type_id in {18, 19} for extension_type_id in parsed.extension_type_ids)
+            else None,
             "supply": parsed.supply,
             "decimals": parsed.decimals,
             "account_data_sha256": parsed.account_data_sha256,
@@ -595,6 +722,9 @@ def apply_mint_account_evidence(
         ]
         if parsed.has_unreviewed_extensions:
             note_parts.append("TOKEN_2022_UNREVIEWED_TLV_EXTENSION")
+        elif parsed.extension_type_ids:
+            note_parts.append("METADATA_EXTENSIONS_ALLOWLISTED_FOR_MINT_FREEZE_ONLY")
+            note_parts.append("METADATA_POINTER_AND_UPDATE_AUTHORITIES_NOT_ASSESSED")
         if not parsed.is_initialized:
             note_parts.append("UNINITIALIZED_MINT")
         copied.fields[field_name] = FieldValue(

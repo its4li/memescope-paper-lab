@@ -16,6 +16,7 @@ from memescope.models import ensure_utc, to_iso, utcnow
 QUOTE_PROVIDER_LABEL = "readonly_quote_v2"
 USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 USDC_DECIMALS = 6
+MAX_QUOTE_FEE_BPS = 10_000
 _RPC_USER_AGENT = "MemeScopePaperLab/0.2 (read-only; paper-mode order quote)"
 _HTTPX_LOGGER = logging.getLogger("httpx")
 
@@ -46,16 +47,43 @@ def _optional_int(value: Any) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, int):
-        return value if value >= 0 else None
+        return value if 0 <= value <= MAX_QUOTE_FEE_BPS else None
     if isinstance(value, float) and math.isfinite(value) and value >= 0 and value == int(value):
+        parsed = int(value)
+        return parsed if parsed <= MAX_QUOTE_FEE_BPS else None
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        return parsed if parsed <= MAX_QUOTE_FEE_BPS else None
+    return None
+
+
+def _optional_nonnegative_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float) and math.isfinite(value) and value >= 0 and value.is_integer():
         return int(value)
     if isinstance(value, str) and value.strip().isdigit():
         return int(value.strip())
     return None
 
 
+def _optional_text(value: Any, *, max_length: int = 120) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > max_length or any(ord(char) < 0x20 for char in text):
+        return None
+    return text
+
+
 @dataclass(frozen=True)
 class QuoteFetchResult:
+    """Quote response; observed_at is a client-side observation clock, not source time."""
+
     ok: bool
     status: str
     reason: str | None = None
@@ -70,6 +98,44 @@ class QuoteFetchResult:
     quote_id: str | None = None
     observed_at: datetime | None = None
     raw_hash: str | None = None
+    fee_mint: str | None = None
+    platform_fee_amount_raw: int | None = None
+    platform_fee_bps: int | None = None
+    platform_fee_mint: str | None = None
+    signature_fee_lamports: int | None = None
+    signature_fee_payer: str | None = None
+    prioritization_fee_lamports: int | None = None
+    prioritization_fee_payer: str | None = None
+    rent_fee_lamports: int | None = None
+    rent_fee_payer: str | None = None
+    gasless: bool | None = None
+
+    def _network_costs(self) -> dict[str, Any]:
+        components = {
+            "signature_fee_lamports": self.signature_fee_lamports,
+            "prioritization_fee_lamports": self.prioritization_fee_lamports,
+            "rent_fee_lamports": self.rent_fee_lamports,
+        }
+        reported = [value for value in components.values() if value is not None]
+        if not reported:
+            coverage = "NOT_REPORTED"
+        elif len(reported) < len(components):
+            coverage = "PARTIAL_REPORT"
+        else:
+            coverage = "ALL_COMPONENTS_REPORTED"
+        return {
+            "unit": "lamports",
+            "components": components,
+            "reported_components_sum_lamports": sum(reported) if reported else None,
+            "coverage": coverage,
+            "usd_value": None,
+            "usd_value_status": "UNPRICED_NO_SOL_USD_CONVERSION",
+            "payer_attribution_status": "QUOTE_ONLY_NO_EXECUTED_SETTLEMENT",
+            "note": (
+                "These are quote-reported estimates, not paid fees. Lamports are not converted "
+                "to USD and are not included in paper cash or PnL."
+            ),
+        }
 
     def serializable(self) -> dict[str, Any]:
         return {
@@ -81,11 +147,25 @@ class QuoteFetchResult:
             "in_amount_raw": self.in_amount_raw,
             "out_amount_raw": self.out_amount_raw,
             "fee_bps": self.fee_bps,
+            "fee_mint": self.fee_mint,
+            "fee_mint_status": "REPORTED" if self.fee_mint else "NOT_REPORTED",
+            "platform_fee_amount_raw": self.platform_fee_amount_raw,
+            "platform_fee_bps": self.platform_fee_bps,
+            "platform_fee_mint": self.platform_fee_mint,
             "price_impact_pct": self.price_impact_pct,
+            "signature_fee_lamports": self.signature_fee_lamports,
+            "signature_fee_payer": self.signature_fee_payer,
+            "prioritization_fee_lamports": self.prioritization_fee_lamports,
+            "prioritization_fee_payer": self.prioritization_fee_payer,
+            "rent_fee_lamports": self.rent_fee_lamports,
+            "rent_fee_payer": self.rent_fee_payer,
+            "gasless": self.gasless,
+            "network_costs": self._network_costs(),
             "router": self.router,
             "quote_id": self.quote_id,
             "observed_at": to_iso(self.observed_at) if self.observed_at else None,
             "raw_hash": self.raw_hash,
+            "execution_status": "QUOTE_ONLY_NOT_EXECUTED",
             "note": (
                 "Read-only order quote for simulated paper sizing; not an executed trade "
                 "and not a guaranteed fill."
@@ -111,7 +191,11 @@ def _get_without_url_logging(
 
 
 class ReadOnlyQuoteProvider:
-    """Optional keyless read-only quote source for paper sizing (single GET, no retries)."""
+    """Optional keyless read-only quote source for paper sizing (single GET, no retries).
+
+    The current response contract has no source timestamp, so observed_at records
+    only the caller's local observation clock and cannot prove upstream data age.
+    """
 
     name = QUOTE_PROVIDER_LABEL
     synthetic = False
@@ -236,6 +320,60 @@ class ReadOnlyQuoteProvider:
         fee_bps = _optional_int(payload.get("feeBps"))
         if payload.get("feeBps") is not None and fee_bps is None:
             return QuoteFetchResult(False, "QUOTE_ERROR", "QUOTE_INVALID_FEE_BPS", raw_hash=raw_hash, **base)
+        fee_mint = _optional_text(payload.get("feeMint"), max_length=64)
+        if payload.get("feeMint") is not None and fee_mint is None:
+            return QuoteFetchResult(False, "QUOTE_ERROR", "QUOTE_INVALID_FEE_MINT", raw_hash=raw_hash, **base)
+        platform_fee_raw = payload.get("platformFee")
+        if platform_fee_raw is not None and not isinstance(platform_fee_raw, dict):
+            return QuoteFetchResult(
+                False, "QUOTE_ERROR", "QUOTE_INVALID_PLATFORM_FEE", raw_hash=raw_hash, **base
+            )
+        platform_fee_raw = platform_fee_raw or {}
+        platform_fee_amount = _optional_nonnegative_int(platform_fee_raw.get("amount"))
+        platform_fee_bps = _optional_int(platform_fee_raw.get("feeBps"))
+        platform_fee_mint = _optional_text(platform_fee_raw.get("feeMint"), max_length=64)
+        if (
+            (platform_fee_raw.get("amount") is not None and platform_fee_amount is None)
+            or (platform_fee_raw.get("feeBps") is not None and platform_fee_bps is None)
+            or (platform_fee_raw.get("feeMint") is not None and platform_fee_mint is None)
+        ):
+            return QuoteFetchResult(
+                False, "QUOTE_ERROR", "QUOTE_INVALID_PLATFORM_FEE", raw_hash=raw_hash, **base
+            )
+
+        network_values: dict[str, int | None] = {}
+        for payload_key, result_key in (
+            ("signatureFeeLamports", "signature_fee_lamports"),
+            ("prioritizationFeeLamports", "prioritization_fee_lamports"),
+            ("rentFeeLamports", "rent_fee_lamports"),
+        ):
+            raw_value = payload.get(payload_key)
+            parsed_value = _optional_nonnegative_int(raw_value)
+            if raw_value is not None and parsed_value is None:
+                return QuoteFetchResult(
+                    False, "QUOTE_ERROR", "QUOTE_INVALID_NETWORK_FEE", raw_hash=raw_hash, **base
+                )
+            network_values[result_key] = parsed_value
+
+        payer_values: dict[str, str | None] = {}
+        for payload_key, result_key in (
+            ("signatureFeePayer", "signature_fee_payer"),
+            ("prioritizationFeePayer", "prioritization_fee_payer"),
+            ("rentFeePayer", "rent_fee_payer"),
+        ):
+            raw_value = payload.get(payload_key)
+            parsed_value = _optional_text(raw_value, max_length=64)
+            if raw_value is not None and parsed_value is None:
+                return QuoteFetchResult(
+                    False, "QUOTE_ERROR", "QUOTE_INVALID_NETWORK_FEE_PAYER", raw_hash=raw_hash, **base
+                )
+            payer_values[result_key] = parsed_value
+        gasless = payload.get("gasless")
+        if gasless is not None and not isinstance(gasless, bool):
+            return QuoteFetchResult(
+                False, "QUOTE_ERROR", "QUOTE_INVALID_GASLESS_FLAG", raw_hash=raw_hash, **base
+            )
+
         price_impact_pct: float | None = None
         if payload.get("priceImpact") is not None:
             price_impact_pct = _safe_float(payload.get("priceImpact"))
@@ -269,7 +407,14 @@ class ReadOnlyQuoteProvider:
             in_amount_raw=in_raw,
             out_amount_raw=out_raw,
             fee_bps=fee_bps,
+            fee_mint=fee_mint,
+            platform_fee_amount_raw=platform_fee_amount,
+            platform_fee_bps=platform_fee_bps,
+            platform_fee_mint=platform_fee_mint,
             price_impact_pct=price_impact_pct,
+            **network_values,
+            **payer_values,
+            gasless=gasless,
             router=router[:30] if router else None,
             quote_id=quote_id,
             observed_at=observed_at,

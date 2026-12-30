@@ -52,6 +52,10 @@ mint_authority_rpc:
   enabled: false
   url: ""
   timeout_seconds: 10
+  # Reuses the same explicit RPC URL; no extra endpoint or implicit public RPC.
+  # Requires exact finalized-slot equality and raw supply reconciliation.
+  holder_concentration_enabled: false
+  holder_max_mints_per_scan: 12
 
 live_paper:
   # Explicit live-data paper mode (default disabled; normal startup/test stay offline).
@@ -74,9 +78,20 @@ quote:
   timeout_seconds: 8
   max_requests_per_minute: 30
   min_interval_seconds: 2.0
+  # Bounded against the local quote observation clock; the response has no source timestamp.
+  max_quote_age_seconds: 30
   notes: >-
     Keyless requests are documented at ~0.5 requests/second; this client enforces
     a minimum 2-second interval by default and one sequential GET per quote.
+
+birdeye_holder:
+  # Optional wallet-mode top-10 holder concentration; disabled by default.
+  # Enabling requires the API key only through MEMESCOPE_BIRDEYE_HOLDER_API_KEY,
+  # max_requests_per_scan=1, and a monthly CU budget >= 30.
+  # The scanner reserves 30 CU per request and enforces a 1-request/second ceiling.
+  enabled: false
+  max_requests_per_scan: 0
+  monthly_compute_unit_budget: 0
 
 app:
   name: "MemeScope Paper Lab"

@@ -39,6 +39,16 @@ const SCAN_STATUS_LABELS = {
   RUNNING: "در حال اجرا",
 };
 
+const READINESS_FIELD_LABELS = {
+  mint_authority: "اختیار ضرب",
+  freeze_authority: "اختیار انجماد",
+  lp_lock_verifiable: "اثبات قفل/سوزاندن LP",
+  top10_holder_pct: "تمرکز ۱۰ دارندهٔ برتر",
+  estimated_price_impact_pct: "اثر قیمت در اندازهٔ quote",
+  unique_wallets: "تعداد کیف‌پول یکتا",
+  wash_trade_repeat_ratio: "نسبت تکرار کیف‌پول (heuristic)",
+};
+
 function el(id) {
   return document.getElementById(id);
 }
@@ -82,7 +92,10 @@ async function api(path, options) {
 }
 
 async function loadDashboard() {
-  const data = await api("/api/dashboard");
+  const [data, readiness] = await Promise.all([
+    api("/api/dashboard"),
+    api("/api/readiness"),
+  ]);
   const paper = data.paper || {};
   el("card-cash").textContent = fmt(paper.cash_balance_usd, 4);
   el("card-realized").textContent = fmt(paper.realized_pnl_usd, 4);
@@ -131,6 +144,58 @@ async function loadDashboard() {
   el("card-recon").innerHTML = data.reconciliation && data.reconciliation.ok
     ? '<span class="status-PASS">متراکم</span>'
     : `<span class="status-FAIL">ناهماهنگ</span> <span class="small muted">${esc((data.reconciliation && data.reconciliation.errors || []).join(", "))}</span>`;
+
+  const ready = readiness.ready_for_live_paper_entries === true;
+  const coverage = readiness.critical_field_coverage || {};
+  const fieldRows = Object.entries(coverage).map(([name, item]) => {
+    const status = item.status === "AVAILABLE" ? "PASS" : item.status === "PARTIAL" ? "WARN" : "FAIL";
+    return `<span class="status-${status}">${esc(READINESS_FIELD_LABELS[name] || name)}: ${esc(item.status)} (${fmt(item.available_snapshots, 0)}/${fmt(item.latest_scan_snapshots, 0)})</span>`;
+  }).join("<br>");
+  const birdeye = readiness.birdeye_holder || {};
+  const usage = birdeye.monthly_usage || {};
+  const entitlementLabel = birdeye.entitlement_status === "VERIFIED_BY_SUCCESSFUL_RESPONSE"
+    ? "پاسخ موفق مشاهده شده"
+    : birdeye.entitlement_status === "NOT_CONFIGURED_OPTIONAL"
+      ? "اختیاری؛ بدون کلید غیرفعال و بدون درخواست"
+      : "تأییدنشده";
+  const holderUsageLabel = birdeye.entitlement_status === "NOT_CONFIGURED_OPTIONAL"
+    ? "مصرف Birdeye: صفر؛ هیچ درخواستی ارسال نشده"
+    : `مصرف CU: ${fmt(usage.compute_units_used, 0)} / ${fmt(usage.monthly_compute_unit_budget, 0)}؛ باقی‌مانده: ${fmt(usage.compute_units_remaining, 0)}؛ سقف ${fmt(birdeye.max_requests_per_scan, 0)} درخواست/اسکن`;
+  const solanaHolderRpc = readiness.solana_holder_rpc || {};
+  const holderSourceNote = (readiness.top10_holder_source_assessment || {}).note || "";
+  const rugcheckSourceNote = (readiness.rugcheck_holder_source_assessment || {}).note || "";
+  const lpLockSourceNote = (readiness.lp_lock_source_assessment || {}).note || "";
+  const uniqueWalletSourceNote = (readiness.unique_wallet_source_assessment || {}).note || "";
+  const washTradeSourceNote = (readiness.wash_trade_source_assessment || {}).note || "";
+  const blockers = (readiness.blockers || []).map((item) => {
+    const field = item.startsWith("CRITICAL_FIELD_MISSING:") ? item.split(":").slice(1).join(":") : item;
+    const translations = {
+      NO_LIVE_SNAPSHOTS_IN_LATEST_SCAN: "در اسکن اخیر snapshot زنده‌ای ثبت نشده",
+      CURRENT_PROVIDER_IS_SYNTHETIC: "منبع فعلی داده نمایشی/سینتیک است",
+      LIVE_MARKET_DATA_NOT_FRESH: "دادهٔ بازار زنده تازه نیست",
+      LIVE_PAPER_MODE_DISABLED: "حالت paper با دادهٔ زنده خاموش است",
+      REQUIRED_LIVE_QUOTES_DISABLED: "quote زندهٔ لازم برای paper خاموش است",
+      NO_PAPER_BUY_CANDIDATE_IN_LATEST_SCAN: "در اسکن اخیر کاندیدای تأییدشدهٔ ریسک وجود ندارد",
+      PAPER_LEDGER_RECONCILIATION_FAILED: "دفتر paper با ledger تطبیق ندارد",
+    };
+    return translations[item] || (item.startsWith("CRITICAL_FIELD_MISSING:")
+      ? `دادهٔ بحرانی موجود نیست: ${READINESS_FIELD_LABELS[field] || field}`
+      : item);
+  });
+  el("card-readiness").innerHTML =
+    `<span class="${ready ? "status-PASS" : "status-FAIL"}">${ready ? "آماده" : "مسدود: آمادگی محصول کامل نیست"}</span><br>` +
+    `<span class="small muted">منبع بازار: ${esc((readiness.live_market_data || {}).source_freshness || "UNKNOWN")}؛ کاندیدای دارای همهٔ فیلدها: ${fmt(readiness.fully_ready_candidates_in_latest_scan, 0)}؛ کاندیدای مجاز ریسک: ${fmt(readiness.paper_buy_candidates_in_latest_scan, 0)}</span><br>` +
+    `<span class="small muted">Holder Birdeye (اختیاری): ${birdeye.configured_enabled ? "فعال" : "خاموش"}؛ کلید محیطی: ${birdeye.credential_configured ? "تنظیم‌شده" : "ندارد"}؛ ${entitlementLabel}</span><br>` +
+    `<span class="small muted">Holder RPC Solana: ${solanaHolderRpc.configured_enabled ? "فعال با endpoint صریح" : "خاموش"}؛ گیت slot دقیق و تطبیق supply اجباری؛ حداکثر ${fmt(solanaHolderRpc.max_mints_per_scan, 0)} mint/اسکن</span><br>` +
+    `<span class="small muted">${holderUsageLabel}</span><br>` +
+    `<div class="small muted">${esc(holderSourceNote)}</div>` +
+    `<div class="small muted">RugCheck: ${esc(rugcheckSourceNote)}</div>` +
+    `<div class="small muted">LP: ${esc(lpLockSourceNote)}</div>` +
+    `<div class="small muted">کیف‌پول‌های یکتا: ${esc(uniqueWalletSourceNote)}</div>` +
+    `<div class="small muted">واش‌ترید: ${esc(washTradeSourceNote)}</div>` +
+    `<div class="small">${fieldRows || "هنوز دادهٔ زنده‌ای برای سنجش پوشش نیست."}</div>` +
+    `<div class="small status-FAIL">${blockers.length ? blockers.map(esc).join("؛ ") : "مانع بحرانی ثبت نشده"}</div>` +
+    `<div class="small muted">هزینه/لغزش paper کالیبرهٔ fill واقعی نیست؛ هزینهٔ شبکه به USD افزوده نشده است.</div>`;
 
   const errors = data.recent_errors || [];
   setBanner(

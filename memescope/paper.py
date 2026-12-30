@@ -4,8 +4,8 @@ import hashlib
 import math
 import re
 import sqlite3
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from typing import Any
 
@@ -19,6 +19,7 @@ from memescope.models import (
     to_iso,
 )
 from memescope.providers.quote import (
+    MAX_QUOTE_FEE_BPS,
     QUOTE_PROVIDER_LABEL,
     USDC_DECIMALS,
     USDC_MINT,
@@ -35,6 +36,24 @@ LIQUIDITY_PENALTY_FACTOR = Decimal("5")
 SIMULATION_LABEL = "SIMULATED_PAPER"
 FILL_SIMULATION_LABEL = "SIMULATED_PAPER_FILL"
 PNL_SIMULATION_LABEL = "SIMULATED_PAPER_PNL"
+QUOTE_FEE_MODEL_SOURCE = "QUOTE_REPORTED_TOTAL_FEE_BPS_ESTIMATE"
+CONFIGURED_FEE_MODEL_SOURCE = "CONFIGURED_DEMO_FEE_BPS"
+CONFIGURED_FEE_FALLBACK_SOURCE = "CONFIGURED_DEMO_FALLBACK"
+RISK_IMPACT_NOTIONAL_USD = Decimal("1000")
+FEE_MODEL_NOTE = (
+    "Paper estimate only: the quote reports total feeBps and feeMint, and quote amounts already "
+    "reflect the quoted swap fee; do not deduct feeBps a second time. feeMint and platform-fee "
+    "amount are retained when reported. Missing feeBps uses an additive configured demo fallback "
+    "with possible overlap with unreported quote fees. Quote-reported network fees remain in lamports and are not priced into USD "
+    "PnL; no transaction was executed or settled."
+)
+PAPER_COST_SCOPE = {
+    "status": "PARTIAL_ESTIMATE_NOT_ALL_IN",
+    "swap_fee": "quote-implied; feeBps is not separately debited",
+    "slippage": "configured demo execution buffer; uncalibrated against fills",
+    "network_costs": "lamport evidence retained when present; USD value unavailable and excluded",
+    "real_fill_reconciliation": "unavailable; quote-only paper simulation",
+}
 _QUOTE_URL_RE = re.compile(r"https?://[^\s\"'<>()\[\],;]+", re.IGNORECASE)
 
 
@@ -320,6 +339,71 @@ class PaperEngine:
             return None, "LIQUIDITY_INVALID"
         return liquidity, None
 
+    @staticmethod
+    def _normalize_quote_timestamp(value: Any) -> tuple[datetime | None, str | None]:
+        if value is None:
+            return None, "QUOTE_TIMESTAMP_MISSING"
+        if isinstance(value, datetime):
+            parsed = value
+        elif isinstance(value, str) and value.strip():
+            text = value.strip()
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            try:
+                parsed = datetime.fromisoformat(text)
+            except ValueError:
+                return None, "QUOTE_TIMESTAMP_INVALID"
+        else:
+            return None, "QUOTE_TIMESTAMP_INVALID"
+        try:
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                return None, "QUOTE_TIMESTAMP_INVALID"
+            return parsed.astimezone(timezone.utc), None
+        except (OverflowError, ValueError):
+            return None, "QUOTE_TIMESTAMP_INVALID"
+
+    def _validate_quote_timestamp(
+        self, value: Any, now: datetime
+    ) -> tuple[datetime | None, str | None]:
+        observed_at, issue = self._normalize_quote_timestamp(value)
+        if issue or observed_at is None:
+            return observed_at, issue or "QUOTE_TIMESTAMP_INVALID"
+        age_seconds = (ensure_utc(now) - observed_at).total_seconds()
+        if age_seconds < 0:
+            return observed_at, "QUOTE_TIMESTAMP_IN_FUTURE"
+        if age_seconds > self.config.quote.max_quote_age_seconds:
+            return observed_at, "QUOTE_STALE"
+        return observed_at, None
+
+    @staticmethod
+    def _quote_fee_issue(value: Any) -> str | None:
+        if value is None:
+            return None
+        if type(value) is not int or not 0 <= value <= MAX_QUOTE_FEE_BPS:
+            return "QUOTE_INVALID_FEE_BPS"
+        return None
+
+    @staticmethod
+    def _quote_fee_value(quote: Any, details: Any = None) -> Any:
+        if isinstance(quote, dict):
+            value = quote.get("fee_bps")
+        else:
+            value = getattr(quote, "fee_bps", None)
+        if value is None and isinstance(details, dict):
+            value = details.get("fee_bps")
+        return value
+
+    def _fee_assumption(
+        self, quote_fee_bps: Any, *, quote_available: bool
+    ) -> tuple[Decimal | None, str, str | None]:
+        issue = self._quote_fee_issue(quote_fee_bps)
+        if issue:
+            return None, "INVALID_QUOTE_FEE", issue
+        if quote_fee_bps is not None:
+            return dec(quote_fee_bps), QUOTE_FEE_MODEL_SOURCE, None
+        source = CONFIGURED_FEE_FALLBACK_SOURCE if quote_available else CONFIGURED_FEE_MODEL_SOURCE
+        return dec(self.cfg.taker_fee_bps), source, None
+
     def _fetch_quote(
         self,
         *,
@@ -338,7 +422,7 @@ class PaperEngine:
                 input_mint=input_mint,
                 output_mint=output_mint,
                 in_amount_raw=amount_raw,
-                observed_at=now,
+                observed_at=None,
             )
         try:
             try:
@@ -359,10 +443,10 @@ class PaperEngine:
                 input_mint=input_mint,
                 output_mint=output_mint,
                 in_amount_raw=amount_raw,
-                observed_at=now,
+                observed_at=None,
             )
         if isinstance(result, dict):
-            ok = bool(result.get("ok"))
+            ok = result.get("ok") is True
             raw_reason = result.get("reason")
             result = QuoteFetchResult(
                 ok=ok,
@@ -374,10 +458,21 @@ class PaperEngine:
                 in_amount_raw=result.get("in_amount_raw"),
                 out_amount_raw=result.get("out_amount_raw"),
                 fee_bps=result.get("fee_bps"),
+                fee_mint=result.get("fee_mint"),
+                platform_fee_amount_raw=result.get("platform_fee_amount_raw"),
+                platform_fee_bps=result.get("platform_fee_bps"),
+                platform_fee_mint=result.get("platform_fee_mint"),
+                signature_fee_lamports=result.get("signature_fee_lamports"),
+                signature_fee_payer=result.get("signature_fee_payer"),
+                prioritization_fee_lamports=result.get("prioritization_fee_lamports"),
+                prioritization_fee_payer=result.get("prioritization_fee_payer"),
+                rent_fee_lamports=result.get("rent_fee_lamports"),
+                rent_fee_payer=result.get("rent_fee_payer"),
+                gasless=result.get("gasless"),
                 price_impact_pct=result.get("price_impact_pct"),
                 router=result.get("router"),
                 quote_id=result.get("quote_id"),
-                observed_at=result.get("observed_at") if isinstance(result.get("observed_at"), datetime) else now,
+                observed_at=result.get("observed_at"),
                 raw_hash=result.get("raw_hash"),
             )
         if not isinstance(result, QuoteFetchResult):
@@ -389,43 +484,36 @@ class PaperEngine:
                 input_mint=input_mint,
                 output_mint=output_mint,
                 in_amount_raw=amount_raw,
-                observed_at=now,
+                observed_at=None,
             )
-        if result.observed_at is None:
-            result = QuoteFetchResult(
-                ok=result.ok,
-                status=result.status,
-                reason=self._quote_error_text(result.reason) if result.reason else None,
+        observed_at, timestamp_issue = self._validate_quote_timestamp(result.observed_at, now)
+        result_reason = self._quote_error_text(result.reason) if result.reason else None
+        result_ok = result.ok is True
+        if result_ok and self._quote_fee_issue(result.fee_bps):
+            return replace(
+                result,
+                ok=False,
+                status="QUOTE_ERROR",
+                reason="QUOTE_INVALID_FEE_BPS",
                 provider=self._safe_quote_label(result.provider),
-                input_mint=result.input_mint,
-                output_mint=result.output_mint,
-                in_amount_raw=result.in_amount_raw,
-                out_amount_raw=result.out_amount_raw,
-                fee_bps=result.fee_bps,
-                price_impact_pct=result.price_impact_pct,
-                router=result.router,
-                quote_id=result.quote_id,
-                observed_at=now,
-                raw_hash=result.raw_hash,
+                observed_at=observed_at,
             )
-        elif result.reason:
-            result = QuoteFetchResult(
-                ok=result.ok,
-                status=result.status,
-                reason=self._quote_error_text(result.reason),
+        if result_ok and timestamp_issue:
+            return replace(
+                result,
+                ok=False,
+                status="QUOTE_ERROR",
+                reason=timestamp_issue,
                 provider=self._safe_quote_label(result.provider),
-                input_mint=result.input_mint,
-                output_mint=result.output_mint,
-                in_amount_raw=result.in_amount_raw,
-                out_amount_raw=result.out_amount_raw,
-                fee_bps=result.fee_bps,
-                price_impact_pct=result.price_impact_pct,
-                router=result.router,
-                quote_id=result.quote_id,
-                observed_at=result.observed_at,
-                raw_hash=result.raw_hash,
+                observed_at=observed_at,
             )
-        return result
+        return replace(
+            result,
+            ok=result_ok,
+            reason=result_reason,
+            provider=self._safe_quote_label(result.provider),
+            observed_at=observed_at,
+        )
 
     def fetch_exit_quote(
         self,
@@ -449,14 +537,14 @@ class PaperEngine:
                 status="QUOTE_ERROR",
                 reason="EXIT_QUOTE_CONTEXT_UNAVAILABLE",
                 provider=QUOTE_PROVIDER_LABEL if self.config.quote.enabled else "quote_disabled",
-                observed_at=now,
+                observed_at=None,
             )
             return {
                 "ok": False,
                 "issue": "EXIT_QUOTE_UNAVAILABLE",
                 "price": None,
                 "liquidity": None,
-                "observed_at": to_iso(now),
+                "observed_at": None,
                 "quote": result,
                 "details": result.serializable(),
             }
@@ -470,14 +558,14 @@ class PaperEngine:
                 status="QUOTE_ERROR",
                 reason="EXIT_QUOTE_IDENTITY_MISMATCH",
                 provider=QUOTE_PROVIDER_LABEL if self.config.quote.enabled else "quote_disabled",
-                observed_at=now,
+                observed_at=None,
             )
             return {
                 "ok": False,
                 "issue": "EXIT_QUOTE_MISMATCH",
                 "price": None,
                 "liquidity": None,
-                "observed_at": to_iso(now),
+                "observed_at": None,
                 "quote": result,
                 "details": result.serializable(),
             }
@@ -494,14 +582,14 @@ class PaperEngine:
                 status="QUOTE_ERROR",
                 reason=liquidity_issue or "LIQUIDITY_UNAVAILABLE",
                 provider=QUOTE_PROVIDER_LABEL if self.config.quote.enabled else "quote_disabled",
-                observed_at=now,
+                observed_at=None,
             )
             return {
                 "ok": False,
                 "issue": "EXIT_QUOTE_UNAVAILABLE",
                 "price": None,
                 "liquidity": None,
-                "observed_at": to_iso(now),
+                "observed_at": None,
                 "quote": result,
                 "details": result.serializable(),
             }
@@ -517,14 +605,14 @@ class PaperEngine:
                 status="QUOTE_ERROR",
                 reason="TOKEN_DECIMALS_UNKNOWN",
                 provider=QUOTE_PROVIDER_LABEL if self.config.quote.enabled else "quote_disabled",
-                observed_at=now,
+                observed_at=None,
             )
             return {
                 "ok": False,
                 "issue": "EXIT_QUOTE_UNAVAILABLE",
                 "price": None,
                 "liquidity": liquidity,
-                "observed_at": to_iso(now),
+                "observed_at": None,
                 "quote": result,
                 "details": result.serializable(),
             }
@@ -537,14 +625,14 @@ class PaperEngine:
                 status="QUOTE_ERROR",
                 reason="QUOTE_AMOUNT_TOO_SMALL",
                 provider=QUOTE_PROVIDER_LABEL if self.config.quote.enabled else "quote_disabled",
-                observed_at=now,
+                observed_at=None,
             )
             return {
                 "ok": False,
                 "issue": "EXIT_QUOTE_UNAVAILABLE",
                 "price": None,
                 "liquidity": liquidity,
-                "observed_at": to_iso(now),
+                "observed_at": None,
                 "quote": result,
                 "details": result.serializable(),
             }
@@ -560,7 +648,7 @@ class PaperEngine:
                 "issue": "EXIT_QUOTE_UNAVAILABLE",
                 "price": None,
                 "liquidity": liquidity,
-                "observed_at": to_iso(quote_result.observed_at or now),
+                "observed_at": to_iso(quote_result.observed_at) if quote_result.observed_at else None,
                 "quote": quote_result,
                 "details": quote_result.serializable(),
             }
@@ -578,7 +666,7 @@ class PaperEngine:
                 input_mint=token_address,
                 output_mint=USDC_MINT,
                 in_amount_raw=amount_raw,
-                observed_at=quote_result.observed_at or now,
+                observed_at=quote_result.observed_at,
                 raw_hash=quote_result.raw_hash,
             )
             return {
@@ -586,7 +674,7 @@ class PaperEngine:
                 "issue": "EXIT_QUOTE_UNAVAILABLE",
                 "price": None,
                 "liquidity": liquidity,
-                "observed_at": to_iso(now),
+                "observed_at": to_iso(quote_result.observed_at) if quote_result.observed_at else None,
                 "quote": bad,
                 "details": bad.serializable(),
             }
@@ -602,7 +690,7 @@ class PaperEngine:
                 output_mint=USDC_MINT,
                 in_amount_raw=amount_raw,
                 out_amount_raw=quote_result.out_amount_raw,
-                observed_at=quote_result.observed_at or now,
+                observed_at=quote_result.observed_at,
                 raw_hash=quote_result.raw_hash,
             )
             return {
@@ -610,7 +698,7 @@ class PaperEngine:
                 "issue": "EXIT_QUOTE_UNAVAILABLE",
                 "price": None,
                 "liquidity": liquidity,
-                "observed_at": to_iso(now),
+                "observed_at": to_iso(quote_result.observed_at) if quote_result.observed_at else None,
                 "quote": bad,
                 "details": bad.serializable(),
             }
@@ -621,27 +709,126 @@ class PaperEngine:
                 status="QUOTE_ERROR",
                 reason="QUOTE_INVALID_PRICE",
                 provider=self._safe_quote_label(quote_result.provider),
-                observed_at=quote_result.observed_at or now,
+                observed_at=quote_result.observed_at,
             )
             return {
                 "ok": False,
                 "issue": "EXIT_QUOTE_UNAVAILABLE",
                 "price": None,
                 "liquidity": liquidity,
-                "observed_at": to_iso(now),
+                "observed_at": to_iso(quote_result.observed_at) if quote_result.observed_at else None,
                 "quote": bad,
                 "details": bad.serializable(),
             }
+        assert quote_result.observed_at is not None
         return {
             "ok": True,
             "issue": None,
             "price": quote_price,
             "liquidity": liquidity,
-            "observed_at": to_iso(quote_result.observed_at or now),
+            "observed_at": to_iso(quote_result.observed_at),
             "quote": quote_result,
             "details": quote_result.serializable(),
             "usd_out": usd_out,
             "token_qty": token_qty,
+        }
+
+    def fetch_risk_price_impact(
+        self, *, snapshot: TokenSnapshot, now: datetime
+    ) -> dict[str, Any]:
+        """Fetch a signed read-only impact quote for the RiskEngine's $1k reference size.
+
+        The quote is an observation, not a fill. Favorable negative impact remains in
+        quote evidence, while the risk input is floored at zero because the risk gate
+        measures adverse price impact only.
+        """
+
+        now = ensure_utc(now)
+        amount_raw = int(RISK_IMPACT_NOTIONAL_USD * (Decimal(10) ** USDC_DECIMALS))
+
+        def failed(reason: str, quote: QuoteFetchResult | None = None) -> dict[str, Any]:
+            evidence: dict[str, Any] = {
+                "status": quote.status if quote is not None else "UNAVAILABLE",
+                "reason": reason,
+                "risk_notional_usd": float(RISK_IMPACT_NOTIONAL_USD),
+                "input_mint": USDC_MINT,
+                "output_mint": snapshot.token_address,
+                "amount_raw": amount_raw,
+                "not_executed": True,
+            }
+            if quote is not None:
+                evidence["quote"] = quote.serializable()
+            return {
+                "ok": False,
+                "reason": reason,
+                "quote": quote,
+                "risk_notional_usd": RISK_IMPACT_NOTIONAL_USD,
+                "amount_raw": amount_raw,
+                "evidence": evidence,
+            }
+
+        if not self.require_live_quotes:
+            return failed("RISK_IMPACT_LIVE_QUOTE_REQUIRED")
+        if snapshot.chain != "solana":
+            return failed("RISK_IMPACT_UNSUPPORTED_CHAIN")
+
+        quote = self._fetch_quote(
+            input_mint=USDC_MINT,
+            output_mint=snapshot.token_address,
+            amount_raw=amount_raw,
+            now=now,
+        )
+        if not quote.ok:
+            return failed(quote.reason or "RISK_IMPACT_QUOTE_UNAVAILABLE", quote)
+        if (
+            quote.input_mint != USDC_MINT
+            or quote.output_mint != snapshot.token_address
+            or quote.in_amount_raw != amount_raw
+            or quote.out_amount_raw is None
+            or quote.out_amount_raw <= 0
+        ):
+            return failed("RISK_IMPACT_QUOTE_INVALID_RESPONSE", quote)
+        if quote.observed_at is None:
+            return failed("RISK_IMPACT_QUOTE_TIMESTAMP_MISSING", quote)
+        if quote.price_impact_pct is None or isinstance(quote.price_impact_pct, bool):
+            return failed("RISK_IMPACT_VALUE_MISSING", quote)
+        try:
+            signed_impact = dec(quote.price_impact_pct)
+        except Exception:
+            return failed("RISK_IMPACT_VALUE_INVALID", quote)
+        try:
+            signed_impact_float = float(signed_impact)
+        except (OverflowError, ValueError):
+            return failed("RISK_IMPACT_VALUE_INVALID", quote)
+        if (
+            not signed_impact.is_finite()
+            or not math.isfinite(signed_impact_float)
+            or signed_impact < Decimal("-100")
+        ):
+            return failed("RISK_IMPACT_VALUE_INVALID", quote)
+
+        risk_impact = max(Decimal("0"), signed_impact)
+        evidence = {
+            "status": "QUOTED",
+            "risk_notional_usd": float(RISK_IMPACT_NOTIONAL_USD),
+            "input_mint": USDC_MINT,
+            "output_mint": snapshot.token_address,
+            "amount_raw": amount_raw,
+            "provider_price_impact_pct": signed_impact_float,
+            "risk_price_impact_pct": float(risk_impact),
+            "negative_impact_treatment": "FLOORED_TO_ZERO_FOR_ADVERSE_RISK",
+            "not_executed": True,
+            "quote": quote.serializable(),
+        }
+        return {
+            "ok": True,
+            "reason": None,
+            "quote": quote,
+            "risk_notional_usd": RISK_IMPACT_NOTIONAL_USD,
+            "amount_raw": amount_raw,
+            "provider_price_impact_pct": signed_impact,
+            "risk_price_impact_pct": risk_impact,
+            "evidence": evidence,
         }
 
     # ---- portfolio and reconciliation --------------------------------
@@ -720,6 +907,47 @@ class PaperEngine:
             if abs(expected_realized - realized) > TOLERANCE:
                 errors.append(f"TRADE_CASH_IDENTITY_MISMATCH_{trade['id']}")
 
+        filled_orders = self.db.fetchall(
+            "SELECT * FROM orders WHERE status IN ('FILLED', 'PARTIAL')"
+        )
+        for order in filled_orders:
+            details = json_loads(order["details_json"], {})
+            if not isinstance(details, dict) or details.get("fee_applied") is not True:
+                continue
+            try:
+                fee_bps = dec(details.get("fee_bps"))
+                fee_basis = dec(details.get("fee_basis_usd"))
+                detail_fee = dec(details.get("fee_usd"))
+                recorded_fee = dec(order["fee_usd"])
+                fee_treatment = details.get("fee_treatment")
+                fee_source = details.get("fee_model_source")
+            except Exception:
+                errors.append(f"ORDER_FEE_EVIDENCE_INVALID_{order['id']}")
+                continue
+            if (
+                not fee_bps.is_finite()
+                or fee_bps < 0
+                or fee_bps > MAX_QUOTE_FEE_BPS
+                or not fee_basis.is_finite()
+                or fee_basis < 0
+            ):
+                errors.append(f"ORDER_FEE_EVIDENCE_INVALID_{order['id']}")
+                continue
+            order_basis = money(dec(order["filled_notional_usd"]))
+            if abs(money(fee_basis) - order_basis) > TOLERANCE:
+                errors.append(f"ORDER_FEE_BASIS_MISMATCH_{order['id']}")
+            if fee_treatment == "EMBEDDED_IN_QUOTE_AMOUNT" and fee_source == QUOTE_FEE_MODEL_SOURCE:
+                expected_fee = Decimal("0")
+            elif fee_treatment == "CONFIGURED_FEE_FALLBACK_ADDITIONAL" and fee_source == CONFIGURED_FEE_FALLBACK_SOURCE:
+                expected_fee = money(order_basis * fee_bps / Decimal("10000"))
+            elif fee_treatment == "ADDITIONAL_DEMO_ESTIMATE" and fee_source == CONFIGURED_FEE_MODEL_SOURCE:
+                expected_fee = money(order_basis * fee_bps / Decimal("10000"))
+            else:
+                errors.append(f"ORDER_FEE_EVIDENCE_INVALID_{order['id']}")
+                continue
+            if abs(expected_fee - recorded_fee) > TOLERANCE or abs(expected_fee - detail_fee) > TOLERANCE:
+                errors.append(f"ORDER_FEE_MODEL_MISMATCH_{order['id']}")
+
         open_rows = self.db.fetchall("SELECT * FROM positions WHERE status = 'OPEN'")
         open_basis = Decimal("0")
         for position in open_rows:
@@ -768,15 +996,39 @@ class PaperEngine:
         draw = int.from_bytes(digest[:8], "big") / float(1 << 64)
         return draw < probability
 
-    def _slippage_bps(self, notional: Decimal, liquidity: Decimal) -> Decimal:
+    def _slippage_components(self, notional: Decimal, liquidity: Decimal) -> dict[str, Decimal]:
         base = dec(self.cfg.slippage_bps)
         latency = dec(self.cfg.latency_ms) / Decimal("1000") * LATENCY_ADVERSE_BPS_PER_SECOND
         liquidity_penalty = Decimal("0")
         if liquidity > 0:
             liquidity_penalty = notional / liquidity * Decimal("10000") * LIQUIDITY_PENALTY_FACTOR
-        total = base + latency + liquidity_penalty
+        uncapped = base + latency + liquidity_penalty
         cap = dec(self.cfg.max_slippage_pct) * Decimal("100")
-        return min(total, cap)
+        return {
+            "base_bps": base,
+            "latency_bps": latency,
+            "liquidity_penalty_bps": liquidity_penalty,
+            "uncapped_total_bps": uncapped,
+            "cap_bps": cap,
+            "applied_bps": min(uncapped, cap),
+        }
+
+    def _slippage_model_evidence(
+        self, notional: Decimal, liquidity: Decimal
+    ) -> dict[str, Any]:
+        components = self._slippage_components(notional, liquidity)
+        return {
+            "model": "CONFIGURED_DEMO_EXECUTION_BUFFER",
+            "calibrated_against_fills": False,
+            **{key: float(value) for key, value in components.items()},
+            "note": (
+                "Configured stress buffer only; it is not measured execution slippage and is "
+                "not calibrated against real fills."
+            ),
+        }
+
+    def _slippage_bps(self, notional: Decimal, liquidity: Decimal) -> Decimal:
+        return self._slippage_components(notional, liquidity)["applied_bps"]
 
     def fresh_quote(
         self,
@@ -846,17 +1098,23 @@ class PaperEngine:
         quote: Decimal,
         liquidity: Decimal,
         position_qty: Decimal,
+        *,
+        fee_bps: Decimal | int | float | None = None,
+        fee_model_source: str = CONFIGURED_FEE_MODEL_SOURCE,
+        fee_included_in_quote: bool = False,
     ) -> dict[str, Any]:
         """Single deterministic exit-cost model shared by close_position and open-position marks."""
 
         exit_notional = quantity(position_qty * quote)
         max_exit_notional = money(liquidity * dec(self.cfg.max_position_pct_of_liquidity) / Decimal("100"))
         liquidity_blocked = exit_notional > max_exit_notional + TOLERANCE
-        slip_bps = self._slippage_bps(exit_notional, liquidity)
+        slippage_model = self._slippage_model_evidence(exit_notional, liquidity)
+        slip_bps = dec(slippage_model["applied_bps"])
         effective = price(quote * (Decimal("1") - slip_bps / Decimal("10000")))
         gross = money(position_qty * effective)
-        fee_rate = dec(self.cfg.taker_fee_bps) / Decimal("10000")
-        fee = money(gross * fee_rate)
+        resolved_fee_bps = dec(self.cfg.taker_fee_bps if fee_bps is None else fee_bps)
+        fee_rate = resolved_fee_bps / Decimal("10000")
+        fee = Decimal("0") if fee_included_in_quote else money(gross * fee_rate)
         net = money(gross - fee)
         slippage_usd = money(position_qty * (quote - effective))
         return {
@@ -864,8 +1122,17 @@ class PaperEngine:
             "max_exit_notional_usd": max_exit_notional,
             "liquidity_blocked": liquidity_blocked,
             "slippage_bps": slip_bps,
+            "slippage_model": slippage_model,
             "effective_price": effective,
             "gross_proceeds_usd": gross,
+            "fee_bps": resolved_fee_bps,
+            "fee_model_source": fee_model_source,
+            "fee_treatment": (
+                "EMBEDDED_IN_QUOTE_AMOUNT" if fee_included_in_quote
+                else "CONFIGURED_FEE_FALLBACK_ADDITIONAL"
+                if fee_model_source == CONFIGURED_FEE_FALLBACK_SOURCE
+                else "ADDITIONAL_DEMO_ESTIMATE"
+            ),
             "fee_usd": fee,
             "net_proceeds_usd": net,
             "slippage_usd": slippage_usd,
@@ -1017,12 +1284,18 @@ class PaperEngine:
             return self._result_from_existing_order(existing_order)
         details: dict[str, Any] = {
             "assumptions": (
-                "live-paper simulated fill: read-only quote-derived price for the intended order size "
-                "plus configured fee/slippage model; not an executed trade or guaranteed fill"
+                "live-paper simulated fill: quote-derived price and total feeBps estimate when available, "
+                "configured demo fee fallback, and configured slippage; not an executed trade or guaranteed fill"
                 if self.require_live_quotes
                 else "deterministic paper fill: snapshot price + configured fee, slippage, latency model, partial-fill rule"
             ),
             "fee_bps": self.cfg.taker_fee_bps,
+            "configured_fee_bps": self.cfg.taker_fee_bps,
+            "fee_model_source": (
+                CONFIGURED_FEE_FALLBACK_SOURCE if self.require_live_quotes else CONFIGURED_FEE_MODEL_SOURCE
+            ),
+            "fee_applied": False,
+            "fee_model_note": FEE_MODEL_NOTE,
             "base_slippage_bps": self.cfg.slippage_bps,
             "latency_ms": self.cfg.latency_ms,
             "latency_adverse_bps_per_second": float(LATENCY_ADVERSE_BPS_PER_SECOND),
@@ -1200,6 +1473,9 @@ class PaperEngine:
 
         quote_source_label = "snapshot_price"
         quote_status_label = "SNAPSHOT_PRICE_USED"
+        applied_fee_bps, fee_model_source, fee_issue = self._fee_assumption(
+            None, quote_available=self.require_live_quotes
+        )
         if self.require_live_quotes:
             provider_label = QUOTE_PROVIDER_LABEL if self.config.quote.enabled else "quote_disabled"
             if quote is None:
@@ -1278,6 +1554,21 @@ class PaperEngine:
                         quote_source=quote_source_label,
                         quote_status="UNKNOWN",
                     )
+                applied_fee_bps, fee_model_source, fee_issue = self._fee_assumption(
+                    quote_result.fee_bps, quote_available=True
+                )
+                if fee_issue or applied_fee_bps is None:
+                    details["quote"] = quote_result.serializable()
+                    details["quote_status"] = "UNKNOWN"
+                    details["quote_error"] = fee_issue or "QUOTE_INVALID_FEE_BPS"
+                    return reject(
+                        "ENTRY_QUOTE_UNAVAILABLE",
+                        {"detail": fee_issue or "QUOTE_INVALID_FEE_BPS"},
+                        status="BLOCKED",
+                        fill_result="UNFILLED",
+                        quote_source=quote_source_label,
+                        quote_status="UNKNOWN",
+                    )
                 quote_usd = money(
                     Decimal(quote_result.in_amount_raw) / (Decimal(10) ** USDC_DECIMALS)
                 )
@@ -1326,7 +1617,7 @@ class PaperEngine:
                     min(Decimal("1"), filled_notional / requested)
                     if requested > 0 else Decimal("0")
                 )
-                quote_observed = to_iso(quote_result.observed_at or now)
+                quote_observed = to_iso(quote_result.observed_at)
                 quote_metadata = quote_result.serializable()
                 quote_metadata.update(
                     {
@@ -1346,13 +1637,19 @@ class PaperEngine:
                 quote_status_label = "QUOTED"
         assert quote is not None and quote > 0
 
-        fee_rate = dec(self.cfg.taker_fee_bps) / Decimal("10000")
-        fee = money(filled_notional * fee_rate)
+        assert applied_fee_bps is not None
+        fee_included_in_quote = fee_model_source == QUOTE_FEE_MODEL_SOURCE
+        fee = (
+            Decimal("0")
+            if fee_included_in_quote
+            else money(filled_notional * applied_fee_bps / Decimal("10000"))
+        )
         total_debit = money(filled_notional + fee)
         if total_debit > cash + TOLERANCE:
             return reject("INSUFFICIENT_PAPER_CASH", {"required_usd": float(total_debit), "available_cash_usd": float(cash)})
 
-        slip_bps = self._slippage_bps(filled_notional, liquidity)
+        slippage_model = self._slippage_model_evidence(filled_notional, liquidity)
+        slip_bps = dec(slippage_model["applied_bps"])
         effective = price(quote * (Decimal("1") + slip_bps / Decimal("10000")))
         filled_quantity = quantity(filled_notional / effective)
         if filled_quantity <= 0:
@@ -1366,7 +1663,21 @@ class PaperEngine:
             {
                 "fill_ratio": float(fill_ratio),
                 "slippage_bps": float(slip_bps),
+                "slippage_model": slippage_model,
+                "cost_scope": dict(PAPER_COST_SCOPE),
                 "filled_notional_usd": float(filled_notional),
+                "fee_bps": float(applied_fee_bps),
+                "configured_fee_bps": self.cfg.taker_fee_bps,
+                "fee_model_source": fee_model_source,
+                "fee_treatment": (
+                    "EMBEDDED_IN_QUOTE_AMOUNT" if fee_included_in_quote
+                    else "CONFIGURED_FEE_FALLBACK_ADDITIONAL"
+                    if fee_model_source == CONFIGURED_FEE_FALLBACK_SOURCE
+                    else "ADDITIONAL_DEMO_ESTIMATE"
+                ),
+                "fee_basis_usd": float(filled_notional),
+                "fee_applied": True,
+                "fee_model_note": FEE_MODEL_NOTE,
                 "fee_usd": float(fee),
                 "slippage_usd": float(slippage_usd),
                 "effective_price_usd": float(effective),
@@ -1639,6 +1950,9 @@ class PaperEngine:
         quote_source_label = "snapshot_price"
         quote_status_label = "SNAPSHOT_PRICE_USED"
         quote_details: dict[str, Any] = {}
+        applied_fee_bps, fee_model_source, fee_issue = self._fee_assumption(
+            None, quote_available=self.require_live_quotes
+        )
         if self.require_live_quotes:
             context = exit_quote if exit_quote is not None else self.fetch_exit_quote(
                 now=now, snapshot=snapshot, position=position
@@ -1672,8 +1986,33 @@ class PaperEngine:
                     quote_status="UNKNOWN",
                     quote_details=quote_details,
                 )
-            quote_observed = str(context.get("observed_at") or to_iso(now))
+            quote_observed_at, quote_time_issue = self._validate_quote_timestamp(
+                context.get("observed_at"), now
+            )
+            if quote_time_issue or quote_observed_at is None:
+                return blocked(
+                    "EXIT_QUOTE_UNAVAILABLE",
+                    None,
+                    {"detail": quote_time_issue or "QUOTE_TIMESTAMP_INVALID"},
+                    quote_source=quote_source_label,
+                    quote_status="UNKNOWN",
+                    quote_details=quote_details,
+                )
+            quote_observed = to_iso(quote_observed_at)
             quote_status_label = "QUOTED"
+            quote_fee_bps = self._quote_fee_value(context_quote, quote_details)
+            applied_fee_bps, fee_model_source, fee_issue = self._fee_assumption(
+                quote_fee_bps, quote_available=True
+            )
+            if fee_issue or applied_fee_bps is None:
+                return blocked(
+                    "EXIT_QUOTE_UNAVAILABLE",
+                    quote,
+                    {"detail": fee_issue or "QUOTE_INVALID_FEE_BPS"},
+                    quote_source=quote_source_label,
+                    quote_status="UNKNOWN",
+                    quote_details=quote_details,
+                )
         else:
             quote, liquidity, quote_issue = self._entry_quote(
                 snapshot, now,
@@ -1713,7 +2052,15 @@ class PaperEngine:
                 quote_details=quote_details,
             )
 
-        estimate = self._exit_estimate(quote, liquidity, position_qty)
+        assert applied_fee_bps is not None
+        estimate = self._exit_estimate(
+            quote,
+            liquidity,
+            position_qty,
+            fee_bps=applied_fee_bps,
+            fee_model_source=fee_model_source,
+            fee_included_in_quote=fee_model_source == QUOTE_FEE_MODEL_SOURCE,
+        )
         if estimate["liquidity_blocked"]:
             return blocked(
                 "EXIT_EXCEEDS_LIQUIDITY_LIMIT",
@@ -1756,7 +2103,15 @@ class PaperEngine:
             "quote_price_usd": float(quote),
             "effective_price_usd": float(effective),
             "slippage_bps": float(slip_bps),
-            "fee_bps": self.cfg.taker_fee_bps,
+            "slippage_model": estimate["slippage_model"],
+            "cost_scope": dict(PAPER_COST_SCOPE),
+            "fee_bps": float(estimate["fee_bps"]),
+            "configured_fee_bps": self.cfg.taker_fee_bps,
+            "fee_model_source": estimate["fee_model_source"],
+            "fee_treatment": estimate["fee_treatment"],
+            "fee_basis_usd": float(gross),
+            "fee_applied": True,
+            "fee_model_note": FEE_MODEL_NOTE,
             "base_slippage_bps": self.cfg.slippage_bps,
             "fee_usd": float(fee),
             "slippage_usd": float(slippage_usd),
@@ -1777,8 +2132,8 @@ class PaperEngine:
             "pnl_label": PNL_SIMULATION_LABEL,
             "fill_result": "FILLED",
             "assumptions": (
-                "exit at read-only quote-derived price for intended position size minus configured "
-                "slippage/fee model; simulation only, not an executed trade or guaranteed fill"
+                "exit at read-only quote-derived price; quote total feeBps estimate when available, "
+                "configured demo fee fallback, and configured slippage; simulation only, not an executed fill"
                 if self.require_live_quotes
                 else "exit at current quote minus deterministic slippage/fee; gap and thin-pool risk can make real fills worse"
             ),
@@ -2053,6 +2408,7 @@ class PaperEngine:
         latest_price: float | None = None,
         *,
         latest_liquidity: float | None = None,
+        estimated_exit_fee_bps: int | None = None,
         quote_observed_at: str | None = None,
     ) -> dict[str, Any] | None:
         """Open paper position marked at a fresh quote.
@@ -2080,7 +2436,12 @@ class PaperEngine:
             "gross_unrealized_pnl_usd": None,
             "gross_unrealized_pnl_pct": None,
             "estimated_exit_fee_usd": None,
+            "estimated_exit_fee_bps": None,
+            "fee_model_source": None,
+            "fee_treatment": None,
             "estimated_exit_slippage_usd": None,
+            "estimated_exit_slippage_bps": None,
+            "slippage_model": None,
             "estimated_exit_costs_usd": None,
             "net_liquidation_value_usd": None,
             "net_unrealized_pnl_usd": None,
@@ -2089,6 +2450,7 @@ class PaperEngine:
             "valuation_reason": "NO_FRESH_QUOTE",
             "simulated": True,
             "pnl_label": PNL_SIMULATION_LABEL,
+            "cost_scope": dict(PAPER_COST_SCOPE),
             # Legacy field names kept for the existing UI: net-of-estimated-exit-costs.
             "unrealized_pnl_usd": None,
             "unrealized_pnl_pct": None,
@@ -2110,13 +2472,31 @@ class PaperEngine:
         if latest_liquidity is None or latest_liquidity <= 0 or not math.isfinite(float(latest_liquidity)):
             view["valuation_reason"] = "NO_FRESH_LIQUIDITY"
             return view
-        estimate = self._exit_estimate(quote, dec(latest_liquidity), qty)
+        fee_bps, fee_model_source, fee_issue = self._fee_assumption(
+            estimated_exit_fee_bps, quote_available=self.require_live_quotes
+        )
+        if fee_issue or fee_bps is None:
+            view["valuation_reason"] = fee_issue or "QUOTE_INVALID_FEE_BPS"
+            return view
+        estimate = self._exit_estimate(
+            quote,
+            dec(latest_liquidity),
+            qty,
+            fee_bps=fee_bps,
+            fee_model_source=fee_model_source,
+            fee_included_in_quote=fee_model_source == QUOTE_FEE_MODEL_SOURCE,
+        )
         net_unrealized = money(estimate["net_proceeds_usd"] - cost_basis)
         view.update(
             {
                 "latest_liquidity_usd": float(dec(latest_liquidity)),
                 "estimated_exit_fee_usd": float(estimate["fee_usd"]),
+                "estimated_exit_fee_bps": float(estimate["fee_bps"]),
+                "fee_model_source": estimate["fee_model_source"],
+                "fee_treatment": estimate["fee_treatment"],
                 "estimated_exit_slippage_usd": float(estimate["slippage_usd"]),
+                "estimated_exit_slippage_bps": float(estimate["slippage_bps"]),
+                "slippage_model": estimate["slippage_model"],
                 "estimated_exit_costs_usd": float(estimate["estimated_exit_costs_usd"]),
                 "net_liquidation_value_usd": float(estimate["net_proceeds_usd"]),
                 "net_unrealized_pnl_usd": float(net_unrealized),

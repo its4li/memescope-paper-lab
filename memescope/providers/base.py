@@ -17,7 +17,7 @@ class ProviderBatch:
     errors: list[str] = field(default_factory=list)
     source: str = "unknown"
     synthetic: bool = False
-    requests_used: int = 1
+    requests_used: int | None = None
     # Raw provider responses kept verbatim for reconstruction (no secrets).
     raw_responses: list[dict[str, Any]] = field(default_factory=list)
     # Normalized OHLCV series; each entry carries provenance and observed_at.
